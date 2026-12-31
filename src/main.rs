@@ -28,6 +28,7 @@ FLAGS:
     --closures          Output closure environment layout and upvalue captures
     --bytecode          Output generated IonVM bytecode instructions (including LLVM JIT IR)
     --run               Compile and execute the program in IonVM
+    --native            Like --run, with native code for functions that only use numbers and bools
     --all               Run and display all compilation passes in sequence
     -h, --help          Print this help message
 
@@ -49,6 +50,7 @@ fn main() -> anyhow::Result<()> {
     let mut show_closures = false;
     let mut show_bytecode = false;
     let mut run_vm = false;
+    let mut native = false;
     let mut show_all = false;
 
     let mut i = 0;
@@ -62,6 +64,10 @@ fn main() -> anyhow::Result<()> {
             "--closures" => show_closures = true,
             "--bytecode" => show_bytecode = true,
             "--run" => run_vm = true,
+            "--native" => {
+                run_vm = true;
+                native = true;
+            }
             "--all" => show_all = true,
             "-o" | "--output" => {
                 i += 1;
@@ -252,7 +258,8 @@ fn main() -> anyhow::Result<()> {
     if run_vm || show_all {
         println!("=== [Execution: IonVM] ===");
         lang::syntax::service::ensure_syntax_library_registered();
-        match IonVM::new(bytecode) {
+        let vm = if native { IonVM::new_native(bytecode) } else { IonVM::new(bytecode) };
+        match vm {
             Ok(mut vm) => match vm.run() {
                 Ok(()) => {
                     if let Some(ret) = vm.entrypoint_return() {
