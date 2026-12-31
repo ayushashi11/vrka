@@ -2,15 +2,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use vmm::bytecode::instruction::{Bytecode, Instruction, OperandType};
 use vmm::bytecode::opcode::Opcode;
+use vmm::bytecode::types::{Layout, LayoutKind, Ty};
 use vmm::lang::matcher::{ArrayPattern, ListSegment, Pattern};
 use vmm::lang::types::{Function, FunctionType, Object, Protection, Value};
 
 use crate::codegen::regalloc::RegAlloc;
+use crate::codegen::typing::{self, Hints};
 use crate::mir::ssa::{
     BlockId, SsaFunction, SsaInst, SsaOp, SsaProgram, SsaTerminator, StringPartValue, ValueId,
 };
 use crate::syntax::StructPatternNode;
-use crate::syntax::cst::{BinOp, LitVal, PatternNode, UnaryOp};
+use crate::syntax::cst::{BinOp, LitVal, PatternNode, TypeAnn, UnaryOp};
 use crate::types::ty::Type;
 
 fn lit_to_value(lit: &LitVal) -> Value {
@@ -45,6 +47,9 @@ pub struct CodeEmitter {
     struct_fields: HashMap<String, Vec<String>>,
     enum_variants: HashMap<String, String>,
     type_prototypes: HashMap<String, String>,
+    /// Structs and enums by the names an annotation can use for them.
+    type_ids: HashMap<String, u32>,
+    hints: HashMap<String, Hints>,
 }
 
 impl CodeEmitter {
@@ -54,6 +59,8 @@ impl CodeEmitter {
             struct_fields: HashMap::new(),
             enum_variants: HashMap::new(),
             type_prototypes: HashMap::new(),
+            type_ids: HashMap::new(),
+            hints: HashMap::new(),
         }
     }
 
@@ -108,6 +115,7 @@ impl CodeEmitter {
                 enum_def.compiled_name.clone(),
             );
         }
+        let layouts = emitter.make_layouts(program);
         for func in &program.functions {
             let fn_types = type_maps.and_then(|m| m.get(&func.name));
             let compiled = emitter.emit_function_with_types(func, fn_types);
@@ -116,6 +124,10 @@ impl CodeEmitter {
 
         // Register all built-in VM functions as Native functions
         for b in crate::builtins::Builtins::all() {
+            // A program's own function wins over a built-in one with the same name.
+            if emitter.functions.iter().any(|f| f.name == b.name) {
+                continue;
+            }
             emitter.functions.push(Function::new(
                 b.name.to_string(),
                 vec![],
@@ -214,11 +226,110 @@ impl CodeEmitter {
             }))
             .collect();
 
-        Bytecode {
+        let mut bytecode = Bytecode {
             functions: emitter.functions,
             entry_point: "main".to_string(),
             native_declarations: vec![],
             object_inits,
+            layouts: None,
+        };
+        typing::add_types(&mut bytecode, layouts, &emitter.hints);
+        bytecode
+    }
+
+    /// The structs and enums of the program, with the types they were annotated with.
+    fn make_layouts(&mut self, program: &SsaProgram) -> Vec<Layout> {
+        let names = program
+            .structs
+            .iter()
+            .map(|s| (&s.name, &s.compiled_name))
+            .chain(program.enums.iter().map(|e| (&e.name, &e.compiled_name)));
+        let mut shared = Vec::new();
+        for (id, (name, compiled_name)) in names.enumerate() {
+            self.type_ids.insert(compiled_name.clone(), id as u32);
+            if name != compiled_name && self.type_ids.insert(name.clone(), id as u32).is_some() {
+                shared.push(name.clone());
+            }
+        }
+        // Two modules can each have a type of this name, and an annotation doesn't say which.
+        for name in shared {
+            self.type_ids.remove(&name);
+        }
+
+        let structs = program.structs.iter().map(|s| {
+            let fields = s.fields.iter().map(|f| (f.name.clone(), self.annotated(&f.type_ann)));
+            (&s.compiled_name, LayoutKind::Struct(fields.collect()))
+        });
+        let enums = program.enums.iter().map(|e| {
+            let variants = e.variants.iter().map(|v| {
+                (v.name.clone(), v.payload.iter().map(|ty| self.annotated(ty)).collect())
+            });
+            (&e.compiled_name, LayoutKind::Enum(variants.collect()))
+        });
+        structs
+            .chain(enums)
+            .enumerate()
+            .map(|(id, (name, kind))| Layout { id: id as u32, name: name.clone(), kind })
+            .collect()
+    }
+
+    /// The type for an annotation. `Any` for one the bytecode has no type for: a type parameter, a
+    /// protocol, a record or a function.
+    fn annotated(&self, ann: &TypeAnn) -> Ty {
+        let TypeAnn::Named { name, args, .. } = ann else {
+            return if matches!(ann, TypeAnn::Tuple(..)) { Ty::Array } else { Ty::Any };
+        };
+        let item = args.first().map(|arg| self.annotated(arg));
+        match (name.as_str(), item) {
+            ("Int", _) => Ty::Int,
+            ("Float", _) => Ty::Float,
+            ("Bool", _) => Ty::Bool,
+            ("String", _) => Ty::Text,
+            ("IntArray", _) | ("Array" | "List", Some(Ty::Int)) => Ty::IntArray,
+            ("FloatArray", _) | ("Array" | "List", Some(Ty::Float)) => Ty::FloatArray,
+            ("Array" | "List", Some(_)) => Ty::Array,
+            _ => self.type_ids.get(name).map_or(Ty::Any, |id| Ty::Named(*id)),
+        }
+    }
+
+    /// The type to try for a value that wasn't annotated.
+    fn inferred(ty: &Type) -> Option<Ty> {
+        match ty {
+            Type::Int => Some(Ty::Int),
+            Type::Float => Some(Ty::Float),
+            Type::Bool => Some(Ty::Bool),
+            Type::String => Some(Ty::Text),
+            Type::IntArray => Some(Ty::IntArray),
+            Type::FloatArray => Some(Ty::FloatArray),
+            Type::Array(item) if **item == Type::Int => Some(Ty::IntArray),
+            Type::Array(item) if **item == Type::Float => Some(Ty::FloatArray),
+            _ => None,
+        }
+    }
+
+    fn make_hints(
+        &self,
+        func: &SsaFunction,
+        regalloc: &RegAlloc,
+        types: Option<&HashMap<ValueId, Type>>,
+    ) -> Hints {
+        let inferred = |value: &ValueId| types.and_then(|t| t.get(value)).and_then(Self::inferred);
+        let known = |ann: &TypeAnn| Some(self.annotated(ann)).filter(|ty| *ty != Ty::Any);
+        Hints {
+            params: func
+                .params
+                .iter()
+                .map(|(_, value, ann)| match ann {
+                    Some(ann) => known(ann),
+                    None => inferred(value),
+                })
+                .collect(),
+            ret: func.ret_type.as_ref().and_then(known),
+            registers: regalloc
+                .map
+                .iter()
+                .filter_map(|(value, register)| Some((*register, inferred(value)?)))
+                .collect(),
         }
     }
 
@@ -328,6 +439,9 @@ impl CodeEmitter {
             }
         }
         let regalloc = RegAlloc::allocate_with_needed(func, &needed);
+
+        let hints = self.make_hints(func, &regalloc, types);
+        self.hints.insert(func.name.clone(), hints);
 
         // Count additional scratch registers needed for env / temp ops
         let mut max_reg = regalloc.total_registers;
@@ -494,7 +608,9 @@ impl CodeEmitter {
                     jump_fixups.push((match_idx, def_op_idx, *default_bb));
                 }
                 SsaTerminator::Unreachable(_) => {
-                    instructions.push(Instruction::new(Opcode::Nop, vec![]));
+                    let message = Value::String("reached code that can't run".to_string());
+                    instructions
+                        .push(Instruction::new(Opcode::Trap, vec![OperandType::Constant(message)]));
                 }
             }
         }
@@ -529,6 +645,7 @@ impl CodeEmitter {
             call_counter: 0,
             jit_compiled_fn: None,
             closure_env: None,
+            types: None,
         }
     }
 
@@ -1288,7 +1405,10 @@ impl CodeEmitter {
                     ));
                 } else if let Some(fn_name) = global_fn_names.get(callee) {
                     if fn_name == "len" && args.len() == 1 {
-                        let dst = dst_reg.unwrap_or(0);
+                        let dst = dst_reg.unwrap_or_else(|| {
+                        *max_reg += 1;
+                        *max_reg - 1
+                    });
                         let arr_op = if let Some(lit) = const_values.get(&args[0]) {
                             OperandType::Constant(lit_to_value(lit))
                         } else {
@@ -1300,7 +1420,10 @@ impl CodeEmitter {
                         ));
                     } else {
                         let callee_op = OperandType::Function(fn_name.clone());
-                        let dst = dst_reg.unwrap_or(0);
+                        let dst = dst_reg.unwrap_or_else(|| {
+                        *max_reg += 1;
+                        *max_reg - 1
+                    });
                         let mut operands = Vec::with_capacity(3 + args.len());
                         operands.push(callee_op);
                         operands.push(OperandType::Offset(args.len() as i64));
@@ -1316,7 +1439,10 @@ impl CodeEmitter {
                     }
                 } else {
                     let callee_op = OperandType::Register(regalloc.get(*callee));
-                    let dst = dst_reg.unwrap_or(0);
+                    let dst = dst_reg.unwrap_or_else(|| {
+                        *max_reg += 1;
+                        *max_reg - 1
+                    });
                     let mut operands = Vec::with_capacity(3 + args.len());
                     operands.push(callee_op);
                     operands.push(OperandType::Offset(args.len() as i64));
@@ -1742,28 +1868,33 @@ impl CodeEmitter {
                 ..
             } => {
                 let dst = dst_reg.expect("new object requires dst");
+                let mut registers = Vec::with_capacity(fields.len());
+                for index in 0..fields.len() {
+                    let arg = args.get(index);
+                    if let Some(register) = arg.and_then(|arg| regalloc.get_opt(*arg)) {
+                        registers.push(register);
+                        continue;
+                    }
+                    let value = match arg.and_then(|arg| const_values.get(arg)) {
+                        Some(lit) => lit_to_value(lit),
+                        None => Value::Nil,
+                    };
+                    let register = *max_reg;
+                    *max_reg += 1;
+                    instructions.push(Instruction::new(
+                        Opcode::LoadConst,
+                        vec![OperandType::Constant(value), OperandType::Register(register)],
+                    ));
+                    registers.push(register);
+                }
                 instructions.push(Instruction::new(
-                    Opcode::NewObject,
+                    Opcode::NewStruct,
                     vec![
-                        OperandType::Register(dst),
                         OperandType::Property(prototype.clone()),
+                        OperandType::RegisterList(registers),
+                        OperandType::Register(dst),
                     ],
                 ));
-                for ((field, _), arg) in fields.iter().zip(args) {
-                    let value = if let Some(lit) = const_values.get(arg) {
-                        OperandType::Constant(lit_to_value(lit))
-                    } else {
-                        OperandType::Register(regalloc.get(*arg))
-                    };
-                    instructions.push(Instruction::new(
-                        Opcode::SetProp,
-                        vec![
-                            OperandType::Register(dst),
-                            OperandType::Property(field.clone()),
-                            value,
-                        ],
-                    ));
-                }
             }
             SsaOp::RecordLit(fields) => {
                 let dst = dst_reg.expect("record literal requires dst");

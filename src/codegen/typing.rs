@@ -1,0 +1,881 @@
+//! Works out the types that go into the bytecode file, and makes the code pass IonVM's load-time
+//! checker.
+//!
+//! The emitter's code rests on inferred types, and inference can be wrong. So nothing here takes an
+//! inferred type as proof. It is a hint: it says which type to try. This pass follows the values
+//! through the whole program and keeps only what holds. Where a value can't be proved to have the
+//! type that an instruction needs, it puts a `cast` in front, which checks the value at run time,
+//! or it uses the general form of the instruction, which takes anything.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use vmm::bytecode::instruction::{Bytecode, Instruction, OperandType};
+use vmm::bytecode::opcode::Opcode;
+use vmm::bytecode::types::{FnSig, FnTypes, Layout, LayoutKind, Ty};
+use vmm::bytecode::verify::{self, Callee, Program, Step, constant_type, read_before_written, step};
+use vmm::lang::types::{Function, FunctionType, Value};
+
+/// What the compiler believes about a function before anything is proved.
+#[derive(Debug, Clone, Default)]
+pub struct Hints {
+    pub params: Vec<Option<Ty>>,
+    pub ret: Option<Ty>,
+    /// Types of registers, where inference found a number, a bool or text.
+    pub registers: HashMap<usize, Ty>,
+}
+
+/// Give `bytecode` types: the layouts of its structs and enums, and the types of its functions.
+/// `hints` has one entry for each function, by name. `layouts` holds the annotated types.
+pub fn add_types(bytecode: &mut Bytecode, layouts: Vec<Layout>, hints: &HashMap<String, Hints>) {
+    let mut typer = Typer::new(bytecode, layouts, hints);
+    loop {
+        typer.find_types(&bytecode.functions);
+        let mut finished = true;
+        for (index, function) in bytecode.functions.iter().enumerate() {
+            finished &= !is_code(function) || typer.widen_unwritten(index, function);
+        }
+        if finished {
+            break;
+        }
+    }
+    for (index, function) in bytecode.functions.iter_mut().enumerate() {
+        if is_code(function) {
+            typer.rewrite(index, function);
+        }
+    }
+    bytecode.layouts = Some(typer.program.layouts);
+}
+
+fn is_code(function: &Function) -> bool {
+    matches!(function.fn_type, FunctionType::Regular | FunctionType::Closure)
+}
+
+fn is_primitive(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Text)
+}
+
+/// Can a slot of type `want` stay that way when a value of type `have` goes into it?
+///
+/// An `any` gets a cast on the way in. Not for arrays: an array that inference calls `[int]` can be
+/// a general array when the program runs, and code that works on either must keep working.
+fn accepts(want: &Ty, have: &Ty) -> bool {
+    let castable = is_primitive(want) || matches!(want, Ty::Named(_));
+    have.flows_to(want) || (*have == Ty::Any && castable)
+}
+
+/// The type for a register that holds both.
+fn join(a: &Ty, b: &Ty) -> Ty {
+    if a == b { a.clone() } else { Ty::Any }
+}
+
+struct FunctionState {
+    name: String,
+    /// Registers not known yet are `Any` here.
+    types: FnTypes,
+    known: Vec<bool>,
+    /// An `any` register for values on their way somewhere else. It comes after the emitter's.
+    spare: usize,
+    /// Registers that some path reads before it writes them. They must be `any`, which starts as nil.
+    unwritten: HashSet<usize>,
+    hints: HashMap<usize, Ty>,
+    ret_known: bool,
+    ret_declared: bool,
+}
+
+struct Typer {
+    program: Program,
+    functions: Vec<FunctionState>,
+    index: HashMap<String, usize>,
+    /// Has a parameter, result, field or payload type changed in this round?
+    signatures_changed: bool,
+}
+
+/// Somewhere a value goes that has one type for the whole program.
+enum Slot {
+    Param(usize, usize),
+    Field(u32, usize),
+    Payload(u32, usize, usize),
+    Ret,
+}
+
+impl Typer {
+    fn new(bytecode: &Bytecode, layouts: Vec<Layout>, hints: &HashMap<String, Hints>) -> Self {
+        let mut program = Program {
+            type_objects: bytecode.object_inits.iter().map(|(name, _)| name.clone()).collect(),
+            ..Program::default()
+        };
+
+        // A function that uses `self` needs an object of the type it is a method of.
+        let mut owners: HashMap<String, Vec<u32>> = HashMap::new();
+        for (name, object) in &bytecode.object_inits {
+            let Some(layout) = layouts.iter().find(|layout| layout.name == *name) else {
+                continue;
+            };
+            for property in object.read().unwrap().properties.values() {
+                if let Value::Function(method) = &property.value {
+                    owners.entry(method.read().unwrap().name.clone()).or_default().push(layout.id);
+                }
+            }
+        }
+        program.layouts = layouts.into_iter().map(Arc::new).collect();
+
+        let mut functions = Vec::new();
+        let mut index = HashMap::new();
+        for function in &bytecode.functions {
+            let hints = hints.get(&function.name).cloned().unwrap_or_default();
+            let uses_this = function
+                .instructions
+                .iter()
+                .any(|inst| inst.operands.contains(&OperandType::This));
+            let this = match owners.get(&function.name).map(Vec::as_slice) {
+                Some([owner]) if uses_this => Ty::Named(*owner),
+                _ => Ty::Any,
+            };
+            // The VM starts `main` without arguments, so they are all nil.
+            let params = (0..function.argument_count)
+                .map(|i| match hints.params.get(i) {
+                    Some(Some(ty)) if function.name != "main" => ty.clone(),
+                    _ => Ty::Any,
+                })
+                .collect();
+            let spare = function.register_count;
+            index.insert(function.name.clone(), functions.len());
+            functions.push(FunctionState {
+                name: function.name.clone(),
+                types: FnTypes {
+                    params,
+                    ret: hints.ret.clone().unwrap_or(Ty::Any),
+                    this,
+                    registers: vec![Ty::Any; spare + 1],
+                },
+                known: vec![false; spare + 1],
+                spare,
+                unwritten: HashSet::new(),
+                hints: hints.registers,
+                ret_known: hints.ret.is_some(),
+                ret_declared: hints.ret.is_some(),
+            });
+            program.functions.insert(function.name.clone(), Callee { types: None });
+        }
+        let mut typer = Typer { program, functions, index, signatures_changed: false };
+        for (i, function) in bytecode.functions.iter().enumerate() {
+            if is_code(function) {
+                typer.publish(i);
+            }
+        }
+        typer
+    }
+
+    /// Let callers see the current parameter and result types of a function.
+    fn publish(&mut self, f: usize) {
+        let state = &self.functions[f];
+        let types = FnTypes { registers: vec![], ..state.types.clone() };
+        let callee = Callee { types: Some(Arc::new(types)) };
+        self.program.functions.insert(state.name.clone(), callee);
+        self.signatures_changed = true;
+    }
+
+    /// Follow the values through every function until nothing changes. Types only ever move towards
+    /// `any`, so this ends.
+    fn find_types(&mut self, functions: &[Function]) {
+        loop {
+            self.signatures_changed = false;
+            for state in &mut self.functions {
+                for register in 0..state.known.len() {
+                    let is_any = register == state.spare || state.unwritten.contains(&register);
+                    state.known[register] = is_any;
+                    state.types.registers[register] = Ty::Any;
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (f, function) in functions.iter().enumerate() {
+                    if is_code(function) {
+                        for inst in &function.instructions {
+                            changed |= self.follow(f, function, inst);
+                        }
+                    }
+                }
+            }
+            if !self.signatures_changed {
+                return;
+            }
+        }
+    }
+
+    /// Apply one instruction to what is known. Returns whether that changed anything.
+    fn follow(&mut self, f: usize, function: &Function, inst: &Instruction) -> bool {
+        let mut changed = false;
+        for inst in self.select(f, inst) {
+            changed |= self.widen_slots(f, &inst);
+            if self.waits_for_result(&inst) {
+                return changed;
+            }
+            let Ok(step) = self.step(f, function, &inst) else {
+                return changed;
+            };
+            if step.uses.iter().any(|read| !self.functions[f].known[read.register]) {
+                return changed;
+            }
+            let state = &mut self.functions[f];
+            let jumps = step.jumps.iter().flat_map(|jump| &jump.writes);
+            for (register, ty) in step.writes.iter().chain(jumps) {
+                let new = if state.known[*register] {
+                    join(&state.types.registers[*register], ty)
+                } else {
+                    ty.clone()
+                };
+                if !state.known[*register] || state.types.registers[*register] != new {
+                    state.known[*register] = true;
+                    state.types.registers[*register] = new;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn step(&self, f: usize, function: &Function, inst: &Instruction) -> Result<Step, String> {
+        let is_closure = function.fn_type == FunctionType::Closure;
+        step(&self.program, &self.functions[f].types, is_closure, inst)
+    }
+
+    /// Does this instruction name a function whose result type isn't known yet?
+    fn waits_for_result(&self, inst: &Instruction) -> bool {
+        inst.opcode != Opcode::Spawn
+            && inst.operands.iter().any(|operand| match operand {
+                OperandType::Function(name) => self.index.get(name).is_some_and(|&callee| {
+                    !self.functions[callee].ret_known
+                        && self.program.functions[name].types.is_some()
+                }),
+                _ => false,
+            })
+    }
+
+    /// The type of a value operand, if it is known.
+    fn operand_type(&self, f: usize, operand: &OperandType) -> Option<Ty> {
+        let state = &self.functions[f];
+        match operand {
+            OperandType::Register(register) => {
+                state.known[*register].then(|| state.types.registers[*register].clone())
+            }
+            OperandType::Constant(value) => constant_type(value).ok(),
+            OperandType::Argument(i) => state.types.params.get(*i).cloned(),
+            OperandType::This => Some(state.types.this.clone()),
+            OperandType::SelfProc => Some(Ty::Int),
+            _ => Some(Ty::Any),
+        }
+    }
+
+    /// Widen the parameters, fields, payloads and results that this instruction puts something
+    /// else into.
+    fn widen_slots(&mut self, f: usize, inst: &Instruction) -> bool {
+        let mut values: Vec<(Slot, OperandType)> = Vec::new();
+        let operands = &inst.operands;
+        let list = |i: usize| match &operands[i] {
+            OperandType::RegisterList(registers) => {
+                registers.iter().map(|r| OperandType::Register(*r)).collect()
+            }
+            _ => Vec::new(),
+        };
+        match (inst.opcode, &operands[..]) {
+            (Opcode::Call | Opcode::Spawn, [OperandType::Function(name), _, args @ .., _]) => {
+                let callee = self.index.get(name).copied();
+                for (i, arg) in args.iter().enumerate() {
+                    if let Some(callee) = callee {
+                        values.push((Slot::Param(callee, i), arg.clone()));
+                    }
+                }
+            }
+            (Opcode::NewStruct, [OperandType::Property(name), ..]) => {
+                if let Some(layout) = self.program.layout(name) {
+                    for (i, value) in list(1).into_iter().enumerate() {
+                        values.push((Slot::Field(layout.id, i), value));
+                    }
+                }
+            }
+            (Opcode::EMakeEnum, [name, variant, ..]) => {
+                if let Some((layout, variant)) = self.find_variant(name, variant) {
+                    for (i, value) in list(2).into_iter().enumerate() {
+                        values.push((Slot::Payload(layout, variant, i), value));
+                    }
+                }
+            }
+            (Opcode::SetProp, [object, OperandType::Property(name), value]) => {
+                if let Some(Ty::Named(id)) = self.operand_type(f, object) {
+                    if let LayoutKind::Struct(fields) = &self.program.layouts[id as usize].kind {
+                        if let Some(i) = fields.iter().position(|(field, _)| field == name) {
+                            values.push((Slot::Field(id, i), value.clone()));
+                        }
+                    }
+                }
+            }
+            (Opcode::Ret, [value]) => values.push((Slot::Ret, value.clone())),
+            _ => {}
+        }
+        let mut changed = false;
+        for (slot, value) in values {
+            if let Some(have) = self.operand_type(f, &value) {
+                changed |= self.widen(f, slot, &have);
+            }
+        }
+        changed
+    }
+
+    fn find_variant(&self, name: &OperandType, variant: &OperandType) -> Option<(u32, usize)> {
+        let (OperandType::Constant(Value::String(name)), OperandType::Constant(Value::String(variant))) =
+            (name, variant)
+        else {
+            return None;
+        };
+        let layout = self.program.layout(name)?;
+        let LayoutKind::Enum(variants) = &layout.kind else {
+            return None;
+        };
+        Some((layout.id, variants.iter().position(|(name, _)| name == variant)?))
+    }
+
+    fn widen(&mut self, f: usize, slot: Slot, have: &Ty) -> bool {
+        match slot {
+            Slot::Param(callee, i) => {
+                let state = &mut self.functions[callee];
+                let Some(want) = state.types.params.get_mut(i) else {
+                    return false;
+                };
+                if accepts(want, have) {
+                    return false;
+                }
+                *want = Ty::Any;
+                if *have != Ty::Any {
+                    // Inference got this function wrong, so don't trust the rest of what it said.
+                    state.hints.clear();
+                }
+                self.publish(callee);
+            }
+            Slot::Ret => {
+                let state = &mut self.functions[f];
+                let new = if !state.ret_known {
+                    have.clone()
+                } else if !state.ret_declared {
+                    join(&state.types.ret, have)
+                } else if accepts(&state.types.ret, have) {
+                    return false;
+                } else {
+                    Ty::Any
+                };
+                if state.ret_known && state.types.ret == new {
+                    return false;
+                }
+                state.ret_known = true;
+                state.types.ret = new;
+                self.publish(f);
+            }
+            Slot::Field(id, i) => {
+                let layout = Arc::make_mut(&mut self.program.layouts[id as usize]);
+                let LayoutKind::Struct(fields) = &mut layout.kind else {
+                    return false;
+                };
+                match fields.get_mut(i) {
+                    Some((_, want)) if !accepts(want, have) => *want = Ty::Any,
+                    _ => return false,
+                }
+                self.signatures_changed = true;
+            }
+            Slot::Payload(id, variant, i) => {
+                let layout = Arc::make_mut(&mut self.program.layouts[id as usize]);
+                let LayoutKind::Enum(variants) = &mut layout.kind else {
+                    return false;
+                };
+                match variants[variant].1.get_mut(i) {
+                    Some(want) if !accepts(want, have) => *want = Ty::Any,
+                    _ => return false,
+                }
+                self.signatures_changed = true;
+            }
+        }
+        true
+    }
+
+    /// Choose the instructions that do the work of `inst`, given what is known about its operands.
+    fn select(&self, f: usize, inst: &Instruction) -> Vec<Instruction> {
+        let state = &self.functions[f];
+        let operands = &inst.operands;
+        let one = |opcode: Opcode| vec![Instruction::new(opcode, operands.clone())];
+        let ty = |i: usize| self.operand_type(f, &operands[i]);
+        // Has this operand the type, or does inference say so, so that a cast is worth a try?
+        let fits = |i: usize, want: Ty| match ty(i) {
+            None => true,
+            Some(Ty::Any) => match &operands[i] {
+                OperandType::Register(register) => state.hints.get(register) == Some(&want),
+                _ => false,
+            },
+            Some(have) => have == want,
+        };
+        let is_array = |want: Ty| ty(0).is_none_or(|have| have == want);
+
+        if let Some((general, want)) = general_form(inst.opcode) {
+            let fast = fits(0, want.clone()) && fits(1, want);
+            return one(if fast { inst.opcode } else { general });
+        }
+        match inst.opcode {
+            Opcode::IArrayGet => {
+                let fast = is_array(Ty::IntArray) && fits(1, Ty::Int);
+                one(if fast { inst.opcode } else { Opcode::GetIndex })
+            }
+            Opcode::IArraySet => {
+                let fast = is_array(Ty::IntArray) && fits(1, Ty::Int) && fits(2, Ty::Int);
+                one(if fast { inst.opcode } else { Opcode::ArraySet })
+            }
+            Opcode::FArraySet => {
+                let fast = is_array(Ty::FloatArray) && fits(1, Ty::Int) && fits(2, Ty::Float);
+                one(if fast { inst.opcode } else { Opcode::ArraySet })
+            }
+            // A variable that changes in a loop. Check it here, so that the loop can keep its type.
+            Opcode::LoadConst => match (&operands[0], &operands[1]) {
+                // The VM gives nil for a name it doesn't know, and the checker refuses the file. Say
+                // nil, so that only a program that really gets here goes wrong.
+                (OperandType::Function(name), dst) if !self.program.functions.contains_key(name) => {
+                    let nil = OperandType::Constant(Value::Nil);
+                    vec![Instruction::new(Opcode::LoadConst, vec![nil, dst.clone()])]
+                }
+                (OperandType::Register(_), OperandType::Register(dst)) if ty(0) == Some(Ty::Any) => {
+                    match self.wanted(f, *dst) {
+                        Some(want) => vec![cast(operands[0].clone(), want, *dst)],
+                        None => one(inst.opcode),
+                    }
+                }
+                _ => one(inst.opcode),
+            },
+            // These give nil for a zero divisor, so the result is only an int once it is checked.
+            Opcode::Div | Opcode::Rem => match &operands[2] {
+                OperandType::Register(dst)
+                    if ty(0) == Some(Ty::Int)
+                        && ty(1) == Some(Ty::Int)
+                        && self.wanted(f, *dst) == Some(Ty::Int) =>
+                {
+                    let spare = OperandType::Register(state.spare);
+                    let mut divide = inst.clone();
+                    divide.operands[2] = spare.clone();
+                    vec![divide, cast(spare, Ty::Int, *dst)]
+                }
+                _ => one(inst.opcode),
+            },
+            Opcode::Call | Opcode::Spawn => self.select_call(f, inst),
+            _ => one(inst.opcode),
+        }
+    }
+
+    /// The type that a register should have, unless it already holds something else too.
+    fn wanted(&self, f: usize, register: usize) -> Option<Ty> {
+        let state = &self.functions[f];
+        let hint = state.hints.get(&register).filter(|ty| is_primitive(ty))?;
+        let holds = !state.known[register] || state.types.registers[register] == *hint;
+        holds.then(|| hint.clone())
+    }
+
+    fn select_call(&self, f: usize, inst: &Instruction) -> Vec<Instruction> {
+        let args = &inst.operands[2..inst.operands.len() - 1];
+        let trap = |message: String| {
+            let message = OperandType::Constant(Value::String(message));
+            vec![Instruction::new(Opcode::Trap, vec![message])]
+        };
+        // Call through an `any`, and leave the check of the arguments to the VM.
+        let unproved = || {
+            let spare = OperandType::Register(self.functions[f].spare);
+            let mut call = inst.clone();
+            let callee = std::mem::replace(&mut call.operands[0], spare.clone());
+            vec![Instruction::new(Opcode::LoadConst, vec![callee, spare]), call]
+        };
+        match &inst.operands[0] {
+            OperandType::Function(name) => match self.program.functions.get(name) {
+                None => trap(format!("function '{}' not found", name)),
+                Some(Callee { types: Some(types) }) if types.params.len() != args.len() => {
+                    let (takes, got) = (types.params.len(), args.len());
+                    trap(format!("'{}' takes {} argument(s), got {}", name, takes, got))
+                }
+                Some(Callee { types: Some(types) }) if types.this != Ty::Any => unproved(),
+                _ => vec![inst.clone()],
+            },
+            callee => match self.operand_type(f, callee) {
+                Some(Ty::Fn(sig)) if !self.arguments_fit(f, &sig, args) => unproved(),
+                _ => vec![inst.clone()],
+            },
+        }
+    }
+
+    fn arguments_fit(&self, f: usize, sig: &FnSig, args: &[OperandType]) -> bool {
+        sig.params.len() == args.len()
+            && sig.params.iter().zip(args).all(|(want, arg)| {
+                self.operand_type(f, arg).is_none_or(|have| accepts(want, &have))
+            })
+    }
+
+    /// Find registers that some path reads before it writes them, and make them `any`. Returns
+    /// whether there were none.
+    fn widen_unwritten(&mut self, f: usize, function: &Function) -> bool {
+        let mut copy = function.clone();
+        self.rewrite(f, &mut copy);
+        let types = copy.types.clone().unwrap();
+        let is_closure = copy.fn_type == FunctionType::Closure;
+        let steps: Result<Vec<Step>, String> = copy
+            .instructions
+            .iter()
+            .map(|inst| step(&self.program, &types, is_closure, inst))
+            .collect();
+        // Code that breaks a rule stays as it is, for the VM to refuse with a message.
+        let found = steps.and_then(|steps| read_before_written(&steps, &types.registers));
+        let state = &mut self.functions[f];
+        let before = state.unwritten.len();
+        // Registers added by `rewrite` are always written first.
+        state.unwritten.extend(
+            found.unwrap_or_default().into_iter().map(|(r, _)| r).filter(|r| *r < state.spare),
+        );
+        state.unwritten.len() == before
+    }
+
+    /// Write the final code and types of a function.
+    fn rewrite(&self, f: usize, function: &mut Function) {
+        let state = &self.functions[f];
+        let old = std::mem::take(&mut function.instructions);
+        let is_closure = function.fn_type == FunctionType::Closure;
+        let mut types = state.types.clone();
+
+        let mut landings = HashSet::new();
+        for (pc, inst) in old.iter().enumerate() {
+            landings.extend(jump_operands(inst).filter_map(|(_, by)| verify::target(pc, by, old.len())));
+        }
+
+        let mut code: Vec<Instruction> = Vec::with_capacity(old.len());
+        // Where each old instruction starts, and the old place of each new instruction that jumps.
+        let mut starts = Vec::with_capacity(old.len());
+        let mut jumps = Vec::new();
+        // The register that holds the checked copy of a value, and which of them are up to date.
+        let mut copies: HashMap<(usize, String), usize> = HashMap::new();
+        let mut fresh: HashSet<usize> = HashSet::new();
+
+        for (pc, inst) in old.iter().enumerate() {
+            starts.push(code.len());
+            if landings.contains(&pc) {
+                fresh.clear();
+            }
+            for mut inst in self.select(f, inst) {
+                let effect = step(&self.program, &types, is_closure, &inst).unwrap_or_default();
+                for read in &effect.uses {
+                    let have = types.registers[read.register].clone();
+                    if have.flows_to(&read.want) {
+                        continue;
+                    }
+                    let copy = *copies
+                        .entry((read.register, read.want.to_string()))
+                        .or_insert_with(|| {
+                            types.registers.push(read.want.clone());
+                            types.registers.len() - 1
+                        });
+                    if fresh.insert(copy) {
+                        code.push(cast(OperandType::Register(read.register), read.want.clone(), copy));
+                    }
+                    match (&mut inst.operands[read.operand], read.item) {
+                        (OperandType::RegisterList(registers), Some(item)) => registers[item] = copy,
+                        (operand, _) => *operand = OperandType::Register(copy),
+                    }
+                }
+                for (written, _) in &effect.writes {
+                    for ((source, _), copy) in &copies {
+                        if source == written {
+                            fresh.remove(copy);
+                        }
+                    }
+                }
+                if jump_operands(&inst).next().is_some() {
+                    jumps.push((code.len(), pc));
+                }
+                code.push(inst);
+            }
+        }
+
+        for (new_pc, old_pc) in jumps {
+            let moved: Vec<(usize, i64)> = jump_operands(&code[new_pc])
+                .map(|(i, by)| match verify::target(old_pc, by, starts.len()) {
+                    Some(target) => (i, starts[target] as i64 - new_pc as i64),
+                    None => (i, by),
+                })
+                .collect();
+            for (i, by) in moved {
+                code[new_pc].operands[i] = OperandType::Offset(by);
+            }
+        }
+
+        let spare_used = code.iter().any(|inst| inst.operands.contains(&OperandType::Register(state.spare)));
+        if types.registers.len() == state.spare + 1 && !spare_used {
+            types.registers.pop();
+        }
+        function.instructions = code;
+        function.register_count = types.registers.len();
+        function.types = Some(Arc::new(types));
+    }
+}
+
+fn cast(value: OperandType, ty: Ty, dst: usize) -> Instruction {
+    Instruction::new(Opcode::Cast, vec![value, OperandType::Type(ty), OperandType::Register(dst)])
+}
+
+/// The operands of an instruction that say where to jump, with their offsets.
+fn jump_operands(inst: &Instruction) -> impl Iterator<Item = (usize, i64)> + '_ {
+    let first = match inst.opcode {
+        Opcode::Jump => 0,
+        Opcode::JumpTrue | Opcode::JumpFalse => 1,
+        // Operand 1 is the number of arms.
+        Opcode::Match => 2,
+        _ => inst.operands.len(),
+    };
+    inst.operands.iter().enumerate().skip(first).filter_map(|(i, operand)| match operand {
+        OperandType::Offset(by) => Some((i, *by)),
+        _ => None,
+    })
+}
+
+/// The general form of a fast instruction, and the type that the fast one needs.
+fn general_form(opcode: Opcode) -> Option<(Opcode, Ty)> {
+    use Opcode::*;
+    Some(match opcode {
+        IAddRRR | IAddRCR => (Add, Ty::Int),
+        ISubRRR | ISubRCR | ISubCRR => (Sub, Ty::Int),
+        IMulRRR | IMulRCR => (Mul, Ty::Int),
+        IDivRCR | IDivCRR => (Div, Ty::Int),
+        IRemRCR | IRemCRR => (Rem, Ty::Int),
+        IEqRRR | IEqRCR => (Eq, Ty::Int),
+        ILtRRR | ILtRCR | ILtCRR => (Lt, Ty::Int),
+        IGtRRR | IGtRCR | IGtCRR => (Gt, Ty::Int),
+        FAddRRR | FAddRCR => (Add, Ty::Float),
+        FSubRRR | FSubRCR | FSubCRR => (Sub, Ty::Float),
+        FMulRRR | FMulRCR => (Mul, Ty::Float),
+        FDivRRR | FDivRCR | FDivCRR => (Div, Ty::Float),
+        FEqRRR | FEqRCR => (Eq, Ty::Float),
+        FLtRRR | FLtRCR | FLtCRR => (Lt, Ty::Float),
+        FGtRRR | FGtRCR | FGtCRR => (Gt, Ty::Float),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vmm::bytecode::serde::{read_bytecode, write_bytecode};
+    use vmm::vm::IonVM;
+
+    /// Compile a program and put it through a file, as `ionvm` would get it.
+    fn build(source: &str) -> Bytecode {
+        let mut file = Vec::new();
+        write_bytecode(&mut file, &crate::compile(source).expect("compiles")).unwrap();
+        let bytecode = read_bytecode(&mut file.as_slice()).unwrap();
+        verify::verify(&bytecode).expect("the load-time checker accepts it");
+        bytecode
+    }
+
+    fn run(source: &str) -> Result<Value, String> {
+        let mut vm = IonVM::new(build(source))?;
+        vm.run()?;
+        Ok(vm.entrypoint_return().unwrap())
+    }
+
+    fn find<'a>(bytecode: &'a Bytecode, name: &str) -> (&'a Function, &'a FnTypes) {
+        let function = bytecode.functions.iter().find(|f| f.name.ends_with(name)).unwrap();
+        (function, function.types.as_ref().unwrap())
+    }
+
+    fn count(function: &Function, opcode: Opcode) -> usize {
+        function.instructions.iter().filter(|inst| inst.opcode == opcode).count()
+    }
+
+    #[test]
+    fn a_loop_over_ints_needs_no_checks() {
+        let bytecode = build(
+            r#"
+            fn step(a, b):
+                return a * 3 + b
+            fn main() -> Int:
+                let s = 0
+                let i = 0
+                while i < 10:
+                    s = step(s, i)
+                    i = i + 1
+                return s
+            "#,
+        );
+        let (step, types) = find(&bytecode, "step");
+        assert_eq!((types.params.as_slice(), &types.ret), (&[Ty::Int, Ty::Int][..], &Ty::Int));
+        assert_eq!(count(step, Opcode::Cast), 0);
+        let (main, types) = find(&bytecode, "main");
+        assert_eq!(count(main, Opcode::Cast), 0);
+        let written = main.instructions.iter().filter(|inst| inst.opcode == Opcode::IAddRCR);
+        assert_eq!(written.count(), 1);
+        assert_eq!(types.ret, Ty::Int);
+    }
+
+    #[test]
+    fn structs_and_enums_get_layouts() {
+        let bytecode = build(
+            r#"
+            struct Point:
+                x: Int
+                name: String
+                items: Array[Int]
+            enum Shape:
+                dot
+                circle(Float)
+                at(Point)
+            fn main() -> Int:
+                let p = Point(1, "a", [1, 2])
+                return p.x
+            "#,
+        );
+        let layouts = bytecode.layouts.as_ref().unwrap();
+        let named = |name: &str| layouts.iter().find(|layout| layout.name.ends_with(name)).unwrap();
+        let point = named("Point");
+        assert_eq!(point.field("x"), Some(&Ty::Int));
+        assert_eq!(point.field("name"), Some(&Ty::Text));
+        assert_eq!(point.field("items"), Some(&Ty::IntArray));
+        assert_eq!(named("Shape").variant("dot"), Some(&[][..]));
+        assert_eq!(named("Shape").variant("circle"), Some(&[Ty::Float][..]));
+        assert_eq!(named("Shape").variant("at"), Some(&[Ty::Named(point.id)][..]));
+        // A type parameter can be anything.
+        assert_eq!(named("Option").variant("some"), Some(&[Ty::Any][..]));
+    }
+
+    #[test]
+    fn a_function_that_gets_two_kinds_of_struct_takes_any() {
+        let source = r#"
+            struct A:
+                x: Int
+            struct B:
+                x: Int
+            fn read(p: A) -> Int:
+                return p.x + 1
+            fn main() -> Int:
+                return read(A(1)) + read(B(2)) + read((x: 3))
+            "#;
+        assert_eq!(find(&build(source), "read").1.params, [Ty::Any]);
+        assert_eq!(run(source), Ok(Value::Int(9)));
+    }
+
+    #[test]
+    fn an_array_that_isnt_an_int_array_keeps_its_values() {
+        let source = r#"
+            fn sum(xs):
+                let s = 0
+                let i = 0
+                while i < len(xs):
+                    s = s + xs[i]
+                    i = i + 1
+                return s
+            fn main() -> Int:
+                let xs = []
+                xs.push(4)
+                xs.push(5)
+                return sum(xs)
+            "#;
+        assert_eq!(run(source), Ok(Value::Int(9)));
+    }
+
+    #[test]
+    fn a_result_that_isnt_what_was_promised_ends_the_process() {
+        let source = r#"
+            fn divide(a: Int, b: Int) -> Int:
+                return a / b
+            fn main() -> Int:
+                return divide(6, 3) + divide(1, 0)
+            "#;
+        assert!(run(source).unwrap_err().contains("expected int, got nil"));
+    }
+
+    #[test]
+    fn a_function_that_can_return_nil_returns_any() {
+        let source = r#"
+            fn find(xs: Array[String], word: String):
+                let i = 0
+                while i < len(xs):
+                    if xs[i] == word:
+                        return i
+                    i = i + 1
+                return nil
+            fn main():
+                return find(["a", "b"], "z")
+            "#;
+        assert_eq!(find(&build(source), "find").1.ret, Ty::Any);
+        assert_eq!(run(source), Ok(Value::Nil));
+    }
+
+    #[test]
+    fn a_type_cannot_be_changed_but_one_object_can() {
+        let program = |target: &str| {
+            format!(
+                r#"
+            struct Dog:
+                age: Int
+            impl Dog:
+                fn hi() -> Int:
+                    return self.age
+            fn other() -> Int:
+                return 99
+            fn main() -> Int:
+                let a = Dog(1)
+                let b = Dog(2)
+                {target}.hi = other
+                return a.hi() * 100 + b.hi()
+            "#
+            )
+        };
+        assert_eq!(run(&program("a")), Ok(Value::Int(9902)));
+        assert!(run(&program("Dog")).unwrap_err().contains("can't change 'hi' of a type"));
+    }
+
+    #[test]
+    fn closures_methods_and_matches_pass_the_checker() {
+        let source = r#"
+            struct Box:
+                n: Int
+            impl Box:
+                fn plus(k: Int) -> Int:
+                    return self.n + k
+            enum Shape:
+                dot
+                rect(Int, Int)
+            fn area(s: Shape) -> Int:
+                return match s:
+                    :dot => 0
+                    :rect(w, h) => w * h
+            fn twice(f, x):
+                return f(f(x))
+            fn main() -> Int:
+                let k = 10
+                let add = fn(x):
+                    return x + k
+                let total = 0
+                total = total + twice(add, 1)
+                total = total + Box(3).plus(4)
+                return total + area(:rect(3, 4)) + area(:dot)
+            "#;
+        assert_eq!(run(source), Ok(Value::Int(21 + 7 + 12)));
+    }
+
+    #[test]
+    fn every_example_passes_the_checker() {
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(examples).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "mesh") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            // Some examples don't compile. That isn't what this test is about.
+            if let Ok(bytecode) = crate::compile_with_path(&source, Some(&path)) {
+                assert_eq!(verify::verify(&bytecode), Ok(()), "{}", path.display());
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4, "only {checked} examples compiled");
+    }
+}
