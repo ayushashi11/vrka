@@ -94,6 +94,7 @@ impl TypeEnv {
                 }
             }
             Type::Array(inner) => Type::Array(Box::new(self.resolve(inner))),
+            Type::Shared(inner) => Type::Shared(Box::new(self.resolve(inner))),
             Type::Tuple(items) => Type::Tuple(items.iter().map(|t| self.resolve(t)).collect()),
             Type::Fn { params, ret } => Type::Fn {
                 params: params.iter().map(|p| self.resolve(p)).collect(),
@@ -147,7 +148,7 @@ impl TypeEnv {
                 self.unify(elem, &Type::Float)
             }
 
-            (Type::Array(e1), Type::Array(e2)) => self.unify(e1, e2),
+            (Type::Array(e1), Type::Array(e2)) | (Type::Shared(e1), Type::Shared(e2)) => self.unify(e1, e2),
 
             (Type::Tuple(items1), Type::Tuple(items2)) if items1.len() == items2.len() => {
                 for (a, b) in items1.iter().zip(items2.iter()) {
@@ -247,7 +248,7 @@ impl TypeEnv {
     fn occurs_in(&self, var: TypeVarId, ty: &Type) -> bool {
         match self.resolve(ty) {
             Type::Var(v) => v == var,
-            Type::Array(inner) => self.occurs_in(var, &inner),
+            Type::Array(inner) | Type::Shared(inner) => self.occurs_in(var, &inner),
             Type::Tuple(items) => items.iter().any(|t| self.occurs_in(var, t)),
             Type::Fn { params, ret } => {
                 params.iter().any(|p| self.occurs_in(var, p)) || self.occurs_in(var, &ret)
@@ -283,6 +284,10 @@ impl TypeEnv {
                         } else {
                             Type::Array(Box::new(Type::Int))
                         }
+                    }
+                    // `shared [Int]`
+                    "shared" if args.len() == 1 => {
+                        Type::Shared(Box::new(self.type_from_ann_with_generics(&args[0], generics)))
                     }
                     _ => {
                         if let Some(enum_def) = self.enum_defs.get(name) {
@@ -376,6 +381,17 @@ impl TypeInferrer {
         }
     }
 
+    /// Only numbers can be in a shared array.
+    fn shareable(&self, item: &Type) -> Result<(), TypeError> {
+        match self.env.resolve(item) {
+            Type::Int | Type::Float | Type::Var(_) => Ok(()),
+            other => Err(TypeError::Custom(format!(
+                "A shared array holds Int or Float items, not {}",
+                other
+            ))),
+        }
+    }
+
     fn freshen_type(&mut self, ty: &Type, substitutions: &mut HashMap<TypeVarId, Type>) -> Type {
         match ty {
             Type::Var(var) => substitutions
@@ -383,6 +399,7 @@ impl TypeInferrer {
                 .or_insert_with(|| self.env.fresh_var())
                 .clone(),
             Type::Array(inner) => Type::Array(Box::new(self.freshen_type(inner, substitutions))),
+            Type::Shared(inner) => Type::Shared(Box::new(self.freshen_type(inner, substitutions))),
             Type::Tuple(items) => Type::Tuple(
                 items
                     .iter()
@@ -509,6 +526,22 @@ impl TypeInferrer {
                 "pop" => Some(Type::Fn {
                     params: vec![],
                     ret: Box::new(option_type(*inner.clone())),
+                }),
+                "get" => Some(Type::Fn {
+                    params: vec![Type::Int],
+                    ret: Box::new(option_type(*inner.clone())),
+                }),
+                _ => None,
+            },
+            Type::Shared(inner) => match field {
+                "length" => Some(Type::Int),
+                "add" => Some(Type::Fn {
+                    params: vec![Type::Int, *inner.clone()],
+                    ret: inner.clone(),
+                }),
+                "swap_if" => Some(Type::Fn {
+                    params: vec![Type::Int, *inner.clone(), *inner.clone()],
+                    ret: Box::new(Type::Bool),
                 }),
                 "get" => Some(Type::Fn {
                     params: vec![Type::Int],
@@ -893,6 +926,20 @@ impl TypeInferrer {
         let mut result = HashMap::new();
         for func in &ssa.functions {
             let val_map = self.infer_function(func)?;
+            for inst in func.blocks.iter().flat_map(|block| &block.instructions) {
+                let SsaOp::Call { callee, args } = &inst.op else { continue };
+                let shares = matches!(self.val_ops.get(callee), Some(SsaOp::GlobalRef(name)) if name == "share");
+                let known = args.first().and_then(|array| val_map.get(array)).is_some_and(|ty| {
+                    matches!(ty, Type::IntArray | Type::FloatArray)
+                        || matches!(ty, Type::Array(item) if item.is_numeric())
+                });
+                if shares && !known {
+                    return Err(TypeError::Custom(format!(
+                        "In '{}', 'share' can't tell if the array holds Int or Float: give it a type",
+                        func.name
+                    )));
+                }
+            }
             result.insert(func.name.clone(), val_map);
         }
 
@@ -1061,7 +1108,7 @@ impl TypeInferrer {
                         Type::FloatArray => {
                             self.env.unify(&dst, &Type::Float)?;
                         }
-                        Type::Array(inner) => {
+                        Type::Array(inner) | Type::Shared(inner) => {
                             self.env.unify(&dst, &inner)?;
                         }
                         _ => {
@@ -1170,7 +1217,15 @@ impl TypeInferrer {
                     None
                 };
 
-                if let Some(builtin) = builtin {
+                if let (Some("share"), [array]) = (builtin.map(|builtin| builtin.name), &args[..]) {
+                    let item = self.env.fresh_var();
+                    let array = self.val_types[array].clone();
+                    self.env.unify(&array, &Type::Array(Box::new(item.clone())))?;
+                    self.shareable(&item)?;
+                    if let Some(dst) = dst_ty {
+                        self.env.unify(&dst, &Type::Shared(Box::new(item)))?;
+                    }
+                } else if let Some(builtin) = builtin {
                     if !builtin.is_variadic {
                         if args.len() != builtin.param_types.len() {
                             return Err(TypeError::ArityMismatch {

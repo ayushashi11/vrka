@@ -42,6 +42,7 @@ pub enum Type {
 
     // ── Polymorphic & Compound Types ────────────────────────────────────────
     Array(Box<Type>), // Dynamic / boxed element array
+    Shared(Box<Type>), // Array of Int or Float that processes share
     Tuple(Vec<Type>),
 
     // ── Row Polymorphic Record for Duck Typing ──────────────────────────────
@@ -107,6 +108,7 @@ impl fmt::Display for Type {
                 write!(f, "FloatRange({})", if *inclusive { "..=" } else { ".." })
             }
             Type::Array(inner) => write!(f, "Array[{}]", inner),
+            Type::Shared(inner) => write!(f, "shared [{}]", inner),
             Type::Tuple(items) => {
                 write!(f, "(")?;
                 for (i, t) in items.iter().enumerate() {

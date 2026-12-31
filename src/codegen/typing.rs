@@ -818,6 +818,104 @@ mod tests {
         assert_eq!(vm.entrypoint_return(), run(source).ok());
     }
 
+    /// Run on the interpreter, as native code, and as native code that is checked at every step.
+    fn run_all(source: &str) -> Result<Value, String> {
+        let interpreted = run(source);
+        for engine in [IonVM::new_native, IonVM::new_native_checked] {
+            let mut vm = engine(build(source)).unwrap();
+            let native = vm.run().map(|()| vm.entrypoint_return().unwrap());
+            assert_eq!(native, interpreted);
+        }
+        interpreted
+    }
+
+    #[test]
+    fn a_result_from_the_vm_reaches_every_engine() {
+        let source = r#"
+            fn half(text: String) -> Result[Int, String]:
+                return match text.to_int():
+                    :ok(n) => :ok(n / 2)
+                    :err(e) => :err(e)
+            fn main() -> Int:
+                let a = match half("10"):
+                    :ok(n) => n
+                    :err(_) => -1
+                let b = match half("zz"):
+                    :ok(n) => n
+                    :err(_) => -1
+                return a * 10 + b
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(49)));
+    }
+
+    #[test]
+    fn processes_count_together_in_a_shared_array() {
+        let source = r#"
+            fn count(counts: shared [Int], n: Int):
+                let i = 0
+                while i < n:
+                    counts.add(0, 1)
+                    i = i + 1
+            fn worker(counts: shared [Int]):
+                count(counts, 1000)
+                send(0, 1)
+            fn main() -> Int:
+                let counts = share([0, 0])
+                spawn worker(counts)
+                spawn worker(counts)
+                receive()
+                receive()
+                counts[1] = counts[0] + counts.length
+                if counts.swap_if(0, 1999, 5):
+                    return -1
+                if counts.swap_if(0, 2000, 5):
+                    return counts[0] + counts[1]
+                return -2
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(2007)));
+        assert_eq!(find(&build(source), "count").1.params, [Ty::SharedInts, Ty::Int]);
+    }
+
+    #[test]
+    fn a_normal_array_is_copied_to_another_process() {
+        let source = r#"
+            fn worker(items: [Int]):
+                items[0] = 99
+                send(0, items)
+            fn main() -> Int:
+                let items = [1]
+                spawn worker(items)
+                let changed = receive()
+                return changed[0] + items[0]
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(100)));
+    }
+
+    #[test]
+    fn an_array_that_was_filled_with_push_can_be_shared() {
+        let source = r#"
+            fn main() -> Float:
+                let items = []
+                items.push(1.5)
+                items.push(2.0)
+                let halves = share(items)
+                items[0] = 100.0
+                return halves[0] + halves.add(1, 1.0) + halves[1]
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Float(6.5)));
+    }
+
+    #[test]
+    fn only_arrays_of_numbers_can_be_shared() {
+        let error = |source: &str| crate::compile(source).unwrap_err().to_string();
+        let texts = error("fn main():\n    share([\"a\"])\n");
+        assert!(texts.contains("A shared array holds Int or Float items, not String"), "{texts}");
+        let unknown = error("fn f(items):\n    share(items)\nfn main():\n    f([1])\n");
+        assert!(unknown.contains("give it a type"), "{unknown}");
+        let push = error("fn main():\n    let a = share([1])\n    a.push(2)\n");
+        assert!(push.contains("shared [Int]"), "{push}");
+    }
+
     #[test]
     fn a_function_that_can_return_nil_returns_any() {
         let source = r#"
@@ -855,7 +953,12 @@ mod tests {
             "#
             )
         };
-        assert_eq!(run(&program("a")), Ok(Value::Int(9902)));
+        assert_eq!(run_all(&program("a")), Ok(Value::Int(9902)));
+        // It keeps its method when it goes to another process.
+        let sent = program("a").replace("return a.hi() * 100", "spawn worker(a)\n                return receive() * 100")
+            + "\n            fn hi(dog: Dog) -> Int:\n                return dog.hi()\n"
+            + "            fn worker(dog: Dog):\n                send(0, hi(dog))\n";
+        assert_eq!(run_all(&sent), Ok(Value::Int(9902)));
         assert!(run(&program("Dog")).unwrap_err().contains("can't change 'hi' of a type"));
     }
 

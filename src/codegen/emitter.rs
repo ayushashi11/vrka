@@ -288,6 +288,8 @@ impl CodeEmitter {
             ("IntArray", _) | ("Array" | "List", Some(Ty::Int)) => Ty::IntArray,
             ("FloatArray", _) | ("Array" | "List", Some(Ty::Float)) => Ty::FloatArray,
             ("Array" | "List", Some(_)) => Ty::Array,
+            ("shared", Some(Ty::Int)) => Ty::SharedInts,
+            ("shared", Some(Ty::Float)) => Ty::SharedFloats,
             _ => self.type_ids.get(name).map_or(Ty::Any, |id| Ty::Named(*id)),
         }
     }
@@ -303,6 +305,8 @@ impl CodeEmitter {
             Type::FloatArray => Some(Ty::FloatArray),
             Type::Array(item) if **item == Type::Int => Some(Ty::IntArray),
             Type::Array(item) if **item == Type::Float => Some(Ty::FloatArray),
+            Type::Shared(item) if **item == Type::Int => Some(Ty::SharedInts),
+            Type::Shared(item) if **item == Type::Float => Some(Ty::SharedFloats),
             _ => None,
         }
     }
@@ -1417,6 +1421,27 @@ impl CodeEmitter {
                         instructions.push(Instruction::new(
                             Opcode::ArrayLen,
                             vec![arr_op, OperandType::Register(dst)],
+                        ));
+                    } else if fn_name == "share" && args.len() == 1 {
+                        let dst = dst_reg.unwrap_or_else(|| {
+                            *max_reg += 1;
+                            *max_reg - 1
+                        });
+                        let item = match types.and_then(|types| types.get(&args[0])) {
+                            Some(Type::FloatArray) => Ty::Float,
+                            Some(Type::Array(item)) if **item == Type::Float => Ty::Float,
+                            Some(Type::IntArray) => Ty::Int,
+                            Some(Type::Array(item)) if **item == Type::Int => Ty::Int,
+                            // Type inference has made sure that it is one of these.
+                            _ => unreachable!("share of an array without a type"),
+                        };
+                        instructions.push(Instruction::new(
+                            Opcode::Share,
+                            vec![
+                                OperandType::Register(regalloc.get(args[0])),
+                                OperandType::Type(item),
+                                OperandType::Register(dst),
+                            ],
                         ));
                     } else {
                         let callee_op = OperandType::Function(fn_name.clone());

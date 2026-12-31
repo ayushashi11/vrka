@@ -167,12 +167,33 @@ type             ::= identifier [ "[" type-list "]" ]
                    | "[" type "]"
                    | "(" [ type-list ] ")"
                    | "fn" "(" [ type-list ] ")" "->" type
+                   | "shared" "[" type "]"
 type-list        ::= type { "," type } [ "," ]
 type-parameters  ::= "[" identifier { "," identifier } [ "," ] "]"
 parameter-list   ::= parameter { "," parameter } [ "," ]
 parameter        ::= identifier [ ":" type ]
 field-definition ::= identifier ":" type
 ```
+
+`shared [Int]` and `shared [Float]` are arrays of numbers that several processes
+can read and change. All other values are copied when they are sent or given to a
+spawned process. `share` makes one from a normal array:
+
+```
+fn worker(counts: shared [Int]):
+    counts.add(0, 1)      // one step, so no count gets lost
+    send(0, 1)
+
+fn main():
+    let counts = share([0, 0])
+    spawn worker(counts)
+    receive()
+    println(counts[0])    // 1
+```
+
+They have a fixed length, `length`, `get(i)`, `add(i, n)`, which gives the old
+value, and `swap_if(i, expected, new)`, which stores `new` only if the item is
+still `expected` and gives whether it did.
 
 ## Blocks and statements
 
