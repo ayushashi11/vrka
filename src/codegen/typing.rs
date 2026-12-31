@@ -787,7 +787,35 @@ mod tests {
             fn main() -> Int:
                 return divide(6, 3) + divide(1, 0)
             "#;
-        assert!(run(source).unwrap_err().contains("expected int, got nil"));
+        assert!(run(source).unwrap_err().contains("division by zero"));
+    }
+
+    #[test]
+    fn functions_on_numbers_run_as_native_code() {
+        let source = r#"
+            fn gcd(a: Int, b: Int) -> Int:
+                if b == 0:
+                    return a
+                return gcd(b, a % b)
+            fn series(n: Int) -> Float:
+                let total = 0.0
+                let i = 0
+                while i < n:
+                    total = total * 0.5 + 1.0
+                    i = i + 1
+                return total
+            fn main() -> Float:
+                if gcd(1071, 462) == 21:
+                    return series(10000)
+                return 0.0
+            "#;
+        let mut vm = IonVM::new_native(build(source)).unwrap();
+        let native = vm.scheduler.native.as_ref().unwrap();
+        for name in ["gcd", "series", "main"] {
+            assert!(!native.skipped().iter().any(|(skipped, _)| skipped.ends_with(name)), "{name}");
+        }
+        vm.run().unwrap();
+        assert_eq!(vm.entrypoint_return(), run(source).ok());
     }
 
     #[test]
