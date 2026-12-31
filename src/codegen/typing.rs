@@ -877,6 +877,154 @@ mod tests {
     }
 
     #[test]
+    fn processes_share_bools() {
+        let source = r#"
+            fn worker(flags: shared [Bool]):
+                flags[1] = true
+                if flags.swap_if(2, false, true):
+                    send(0, 1)
+                else:
+                    send(0, 0)
+            fn main() -> Int:
+                let flags = share([true, false, false])
+                spawn worker(flags)
+                let swapped = receive()
+                if flags[0] and flags[1] and flags[2]:
+                    return swapped * 10 + flags.length
+                return -1
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(13)));
+        assert_eq!(find(&build(source), "worker").1.params, [Ty::SharedBools]);
+    }
+
+    #[test]
+    fn processes_share_a_struct_of_numbers() {
+        let source = r#"
+            struct Stats:
+                count: Int
+                total: Float
+                done: Bool
+            fn worker(stats: shared Stats, n: Int):
+                let i = 0
+                while i < n:
+                    stats.add("count", 1)
+                    stats.add("total", 0.5)
+                    i = i + 1
+                send(0, 1)
+            fn main() -> Float:
+                let stats = share(Stats(0, 0.0, false))
+                spawn worker(stats, 100)
+                spawn worker(stats, 100)
+                receive()
+                receive()
+                stats.done = true
+                if stats.swap_if("count", 200, 7) and stats.done and stats.count == 7:
+                    return stats.total
+                return -1.0
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Float(100.0)));
+        let built = build(source);
+        let worker = find(&built, "worker").1;
+        assert!(matches!(worker.params[..], [Ty::SharedStruct(_), Ty::Int]), "{:?}", worker.params);
+    }
+
+    #[test]
+    fn a_shared_struct_is_not_a_copy() {
+        let source = r#"
+            struct Point:
+                x: Int
+                y: Int
+            fn main() -> Int:
+                let p = Point(1, 2)
+                let shared_p = share(p)
+                p.x = 50
+                shared_p.y = 40
+                return shared_p.x + shared_p.y + p.y
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(43)));
+    }
+
+    #[test]
+    fn structs_inside_structs_are_copied_whole() {
+        let source = r#"
+            struct Point:
+                x: Int
+                y: Int
+            struct Line:
+                start: Point
+                end: Point
+            fn length2(l: Line) -> Int:
+                let dx = l.end.x - l.start.x
+                let dy = l.end.y - l.start.y
+                return dx * dx + dy * dy
+            fn worker(l: Line):
+                l.start.x = 100
+                send(0, l)
+            fn main() -> Int:
+                let l = Line(Point(0, 0), Point(3, 4))
+                spawn worker(l)
+                let moved = receive()
+                l.end.y = 5
+                return length2(l) * 1000 + moved.start.x + l.start.x
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(34100)));
+    }
+
+    #[test]
+    fn a_shared_struct_holds_structs() {
+        let source = r#"
+            struct Point:
+                x: Int
+                y: Float
+            struct Line:
+                start: Point
+                end: Point
+                done: Bool
+            fn worker(line: shared Line):
+                let start = line.start
+                start.x = 7
+                line.end.add("x", 10)
+                line.end = Point(line.end.x + 1, 2.5)
+                line.done = true
+                send(0, 1)
+            fn main() -> Int:
+                let plain = Line(Point(1, 0.5), Point(2, 1.5), false)
+                let line = share(plain)
+                plain.start.x = 99
+                spawn worker(line)
+                receive()
+                if line.done and line.end.y == 2.5 and line.start.y == 0.5:
+                    return line.start.x * 100 + line.end.x
+                return -1
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(713)));
+    }
+
+    #[test]
+    fn a_struct_that_holds_text_or_arrays_cannot_be_shared() {
+        let error = |source: &str| crate::compile(source).unwrap_err().to_string();
+        let text = error(
+            "struct Tag:\n    name: String\nstruct Box:\n    tag: Tag\nfn main():\n    share(Box(Tag(\"a\")))\n",
+        );
+        assert!(text.contains("but 'name' is String"), "{text}");
+        let items = error("struct Box:\n    items: Array[Int]\nfn main():\n    share(Box([1]))\n");
+        assert!(items.contains("but 'items' is"), "{items}");
+    }
+
+    #[test]
+    fn only_structs_of_numbers_and_bools_can_be_shared() {
+        let error = |source: &str| crate::compile(source).unwrap_err().to_string();
+        let text = error("struct Named:\n    name: String\nfn main():\n    share(Named(\"a\"))\n");
+        assert!(text.contains("A shared struct holds Int, Float, Bool and struct fields, but 'name' is String"), "{text}");
+        let missing = error(
+            "struct P:\n    x: Int\nfn main():\n    let p = share(P(1))\n    p.z = 2\n",
+        );
+        assert!(!missing.is_empty());
+        let wrong = error("struct P:\n    x: Int\nfn main():\n    let p = share(P(1))\n    p.x = 1.5\n");
+        assert!(!wrong.is_empty());
+    }
+
+    #[test]
     fn a_normal_array_is_copied_to_another_process() {
         let source = r#"
             fn worker(items: [Int]):
@@ -909,7 +1057,7 @@ mod tests {
     fn only_arrays_of_numbers_can_be_shared() {
         let error = |source: &str| crate::compile(source).unwrap_err().to_string();
         let texts = error("fn main():\n    share([\"a\"])\n");
-        assert!(texts.contains("A shared array holds Int or Float items, not String"), "{texts}");
+        assert!(texts.contains("A shared array holds Int, Float or Bool items, not String"), "{texts}");
         let unknown = error("fn f(items):\n    share(items)\nfn main():\n    f([1])\n");
         assert!(unknown.contains("give it a type"), "{unknown}");
         let push = error("fn main():\n    let a = share([1])\n    a.push(2)\n");

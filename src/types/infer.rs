@@ -95,6 +95,7 @@ impl TypeEnv {
             }
             Type::Array(inner) => Type::Array(Box::new(self.resolve(inner))),
             Type::Shared(inner) => Type::Shared(Box::new(self.resolve(inner))),
+            Type::SharedStruct(inner) => Type::SharedStruct(Box::new(self.resolve(inner))),
             Type::Tuple(items) => Type::Tuple(items.iter().map(|t| self.resolve(t)).collect()),
             Type::Fn { params, ret } => Type::Fn {
                 params: params.iter().map(|p| self.resolve(p)).collect(),
@@ -148,7 +149,16 @@ impl TypeEnv {
                 self.unify(elem, &Type::Float)
             }
 
-            (Type::Array(e1), Type::Array(e2)) | (Type::Shared(e1), Type::Shared(e2)) => self.unify(e1, e2),
+            (Type::Array(e1), Type::Array(e2))
+            | (Type::Shared(e1), Type::Shared(e2))
+            | (Type::SharedStruct(e1), Type::SharedStruct(e2)) => self.unify(e1, e2),
+
+            // Duck typing: a shared struct has its fields, like the struct.
+            (Type::Record { row: Some(_), .. }, Type::SharedStruct(inner))
+            | (Type::SharedStruct(inner), Type::Record { row: Some(_), .. }) => {
+                let record = if matches!(t1, Type::Record { .. }) { t1.clone() } else { t2.clone() };
+                self.unify(&record, inner)
+            }
 
             (Type::Tuple(items1), Type::Tuple(items2)) if items1.len() == items2.len() => {
                 for (a, b) in items1.iter().zip(items2.iter()) {
@@ -248,7 +258,9 @@ impl TypeEnv {
     fn occurs_in(&self, var: TypeVarId, ty: &Type) -> bool {
         match self.resolve(ty) {
             Type::Var(v) => v == var,
-            Type::Array(inner) | Type::Shared(inner) => self.occurs_in(var, &inner),
+            Type::Array(inner) | Type::Shared(inner) | Type::SharedStruct(inner) => {
+                self.occurs_in(var, &inner)
+            }
             Type::Tuple(items) => items.iter().any(|t| self.occurs_in(var, t)),
             Type::Fn { params, ret } => {
                 params.iter().any(|p| self.occurs_in(var, p)) || self.occurs_in(var, &ret)
@@ -289,6 +301,10 @@ impl TypeEnv {
                     "shared" if args.len() == 1 => {
                         Type::Shared(Box::new(self.type_from_ann_with_generics(&args[0], generics)))
                     }
+                    // `shared Point`
+                    SHARED_STRUCT if args.len() == 1 => Type::SharedStruct(Box::new(
+                        self.type_from_ann_with_generics(&args[0], generics),
+                    )),
                     _ => {
                         if let Some(enum_def) = self.enum_defs.get(name) {
                             let enum_generics: HashMap<_, _> = enum_def
@@ -381,15 +397,48 @@ impl TypeInferrer {
         }
     }
 
-    /// Only numbers can be in a shared array.
+    /// Only numbers and bools can be in a shared array.
     fn shareable(&self, item: &Type) -> Result<(), TypeError> {
         match self.env.resolve(item) {
-            Type::Int | Type::Float | Type::Var(_) => Ok(()),
+            Type::Int | Type::Float | Type::Bool | Type::Var(_) => Ok(()),
             other => Err(TypeError::Custom(format!(
-                "A shared array holds Int or Float items, not {}",
+                "A shared array holds Int, Float or Bool items, not {}",
                 other
             ))),
         }
+    }
+
+    /// Only a struct whose fields are all numbers, bools and structs of them can be shared.
+    fn shareable_struct(&self, record: &Type) -> Result<(), TypeError> {
+        self.shareable_inside(record, 0)
+    }
+
+    fn shareable_inside(&self, record: &Type, depth: usize) -> Result<(), TypeError> {
+        if depth > 64 {
+            return Err(TypeError::Custom("A shared struct can't hold itself".to_string()));
+        }
+        let Type::Record { fields, row: None } = self.env.resolve(record) else {
+            return Err(TypeError::Custom(format!(
+                "Only a struct can be shared this way, not {}",
+                self.env.resolve(record)
+            )));
+        };
+        let mut names: Vec<_> = fields.keys().collect();
+        names.sort();
+        for name in names {
+            let ty = self.env.resolve(&fields[name]);
+            match ty {
+                Type::Int | Type::Float | Type::Bool => {}
+                Type::Record { row: None, .. } => self.shareable_inside(&ty, depth + 1)?,
+                ty => {
+                    return Err(TypeError::Custom(format!(
+                        "A shared struct holds Int, Float, Bool and struct fields, but '{}' is {}",
+                        name, ty
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn freshen_type(&mut self, ty: &Type, substitutions: &mut HashMap<TypeVarId, Type>) -> Type {
@@ -400,6 +449,9 @@ impl TypeInferrer {
                 .clone(),
             Type::Array(inner) => Type::Array(Box::new(self.freshen_type(inner, substitutions))),
             Type::Shared(inner) => Type::Shared(Box::new(self.freshen_type(inner, substitutions))),
+            Type::SharedStruct(inner) => {
+                Type::SharedStruct(Box::new(self.freshen_type(inner, substitutions)))
+            }
             Type::Tuple(items) => Type::Tuple(
                 items
                     .iter()
@@ -930,12 +982,12 @@ impl TypeInferrer {
                 let SsaOp::Call { callee, args } = &inst.op else { continue };
                 let shares = matches!(self.val_ops.get(callee), Some(SsaOp::GlobalRef(name)) if name == "share");
                 let known = args.first().and_then(|array| val_map.get(array)).is_some_and(|ty| {
-                    matches!(ty, Type::IntArray | Type::FloatArray)
-                        || matches!(ty, Type::Array(item) if item.is_numeric())
+                    matches!(ty, Type::IntArray | Type::FloatArray | Type::Record { row: None, .. })
+                        || matches!(ty, Type::Array(item) if item.is_numeric() || **item == Type::Bool)
                 });
                 if shares && !known {
                     return Err(TypeError::Custom(format!(
-                        "In '{}', 'share' can't tell if the array holds Int or Float: give it a type",
+                        "In '{}', 'share' can't tell if the array holds Int, Float or Bool: give it a type",
                         func.name
                     )));
                 }
@@ -1130,7 +1182,37 @@ impl TypeInferrer {
                         .and_then(|name| self.enum_methods.get(&name))
                         .and_then(|methods| methods.get(field))
                         .cloned();
-                    if let Some(method) = enum_method {
+                    if let Type::SharedStruct(inner) = &resolved_base {
+                        let field_ty = match self.env.resolve(inner) {
+                            Type::Record { fields, .. } => fields.get(field).cloned(),
+                            _ => None,
+                        };
+                        let ty = match (field_ty.map(|ty| self.env.resolve(&ty)), field.as_str()) {
+                            // A struct inside is shared with it.
+                            (Some(record @ Type::Record { .. }), _) => Type::SharedStruct(Box::new(record)),
+                            (Some(ty), _) => ty,
+                            // `p.add("x", 1)` and `p.swap_if("x", old, new)` name the field; the VM
+                            // checks it and the numbers' types.
+                            (None, "add") => {
+                                let n = self.env.fresh_var();
+                                Type::Fn { params: vec![Type::String, n.clone()], ret: Box::new(n) }
+                            }
+                            (None, "swap_if") => {
+                                let item = self.env.fresh_var();
+                                Type::Fn {
+                                    params: vec![Type::String, item.clone(), item],
+                                    ret: Box::new(Type::Bool),
+                                }
+                            }
+                            (None, _) => {
+                                return Err(TypeError::Custom(format!(
+                                    "{} has no field '{}'",
+                                    resolved_base, field
+                                )));
+                            }
+                        };
+                        self.env.unify(&dst, &ty)?;
+                    } else if let Some(method) = enum_method {
                         let mut substitutions = HashMap::new();
                         let receiver = self.freshen_type(&method.receiver, &mut substitutions);
                         let signature = self.freshen_type(&method.signature, &mut substitutions);
@@ -1158,6 +1240,13 @@ impl TypeInferrer {
             SsaOp::StoreField { base, field, val } => {
                 let base_ty = self.val_types[base].clone();
                 let val_ty = self.val_types[val].clone();
+                if let Type::SharedStruct(inner) = self.env.resolve(&base_ty) {
+                    let mut fields = HashMap::new();
+                    fields.insert(field.clone(), val_ty);
+                    let row = Some(self.env.fresh_row());
+                    self.env.unify(&inner, &Type::Record { fields, row })?;
+                    return Ok(());
+                }
                 let row = self.env.fresh_row();
                 let mut fields = HashMap::new();
                 fields.insert(field.clone(), val_ty);
@@ -1217,7 +1306,18 @@ impl TypeInferrer {
                     None
                 };
 
-                if let (Some("share"), [array]) = (builtin.map(|builtin| builtin.name), &args[..]) {
+                let share_struct = |this: &Self, value: &ValueId| {
+                    matches!(this.env.resolve(&this.val_types[value]), Type::Record { row: None, .. })
+                };
+                if let (Some("share"), [value]) = (builtin.map(|builtin| builtin.name), &args[..])
+                    && share_struct(self, value)
+                {
+                    let record = self.val_types[value].clone();
+                    self.shareable_struct(&record)?;
+                    if let Some(dst) = dst_ty {
+                        self.env.unify(&dst, &Type::SharedStruct(Box::new(record)))?;
+                    }
+                } else if let (Some("share"), [array]) = (builtin.map(|builtin| builtin.name), &args[..]) {
                     let item = self.env.fresh_var();
                     let array = self.val_types[array].clone();
                     self.env.unify(&array, &Type::Array(Box::new(item.clone())))?;

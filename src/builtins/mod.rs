@@ -112,7 +112,7 @@ impl Builtins {
             param_types: vec![Type::Array(Box::new(Type::Int))],
             is_variadic: false,
             ret_type: Type::Shared(Box::new(Type::Int)),
-            doc: "Copies an array of Int or Float into a shared array, which every process it is sent to can read and change",
+            doc: "Copies an array of Int, Float or Bool into a shared array, or a struct of them into a shared struct, which every process it is sent to can read and change",
         });
 
         // ── IonVM TCP Networking Internals ───────────────────────────────────

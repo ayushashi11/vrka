@@ -1383,6 +1383,16 @@ impl<'a> Parser<'a> {
                 let mut args = Vec::new();
                 let mut span = tok.span;
 
+                // `shared Point`: a struct that processes share.
+                if type_name == "shared" && matches!(self.current.kind, TokenKind::Ident(_)) {
+                    let inner = self.parse_type_ann()?;
+                    return Ok(TypeAnn::Named {
+                        name: crate::types::ty::SHARED_STRUCT.to_string(),
+                        span: span.merge(inner.span()),
+                        args: vec![inner],
+                    });
+                }
+
                 if self.match_token(&TokenKind::LBracket) {
                     while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
                         args.push(self.parse_type_ann()?);
