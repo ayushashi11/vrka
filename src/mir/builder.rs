@@ -2,7 +2,11 @@ use super::ssa::*;
 use crate::sema::{ResolvedProgram, ResolvedVar};
 use crate::syntax::cst::*;
 use crate::syntax::token::Span;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// One declaration of a variable. An inner `let` with the same name is a different variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VarId(usize);
 
 pub struct LoopCtx {
     pub header_bb: BlockId,
@@ -15,7 +19,9 @@ pub struct SsaBuilder<'a> {
     pub compiled_name: String,
     pub current_func: SsaFunction,
     pub current_bb: BlockId,
-    pub var_defs: HashMap<BlockId, HashMap<String, ValueId>>,
+    pub scopes: Vec<HashMap<String, VarId>>,
+    pub var_names: Vec<String>,
+    pub var_defs: HashMap<BlockId, BTreeMap<VarId, ValueId>>,
     pub loop_stack: Vec<LoopCtx>,
     pub nested_functions: Vec<SsaFunction>,
     pub env_cache: HashMap<Vec<ValueId>, ValueId>,
@@ -31,13 +37,15 @@ impl<'a> SsaBuilder<'a> {
         let current_func = SsaFunction::new(name.clone(), ret_type, span);
         let entry_bb = current_func.entry_block;
         let mut var_defs = HashMap::new();
-        var_defs.insert(entry_bb, HashMap::new());
+        var_defs.insert(entry_bb, BTreeMap::new());
 
         Self {
             resolved,
             compiled_name: name.clone(),
             current_func,
             current_bb: entry_bb,
+            scopes: vec![HashMap::new()],
+            var_names: Vec::new(),
             var_defs,
             loop_stack: Vec::new(),
             nested_functions: Vec::new(),
@@ -81,7 +89,7 @@ impl<'a> SsaBuilder<'a> {
                 .current_func
                 .params
                 .push((param.name.clone(), val, param.type_ann.clone()));
-            builder.set_var(&param.name, val);
+            builder.declare_var(&param.name, val);
         }
 
         // Lower function body
@@ -108,22 +116,154 @@ impl<'a> SsaBuilder<'a> {
         Self::build_function_with_nested(resolved, func_def, &mut extra)
     }
 
-    fn set_var(&mut self, name: &str, val: ValueId) {
+    fn declare_var(&mut self, name: &str, val: ValueId) {
+        let var = VarId(self.var_names.len());
+        self.var_names.push(name.to_string());
+        self.scopes
+            .last_mut()
+            .expect("function scope")
+            .insert(name.to_string(), var);
+        self.set_var(var, val);
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<VarId> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn set_var(&mut self, var: VarId, val: ValueId) {
         self.var_defs
             .entry(self.current_bb)
             .or_default()
-            .insert(name.to_string(), val);
+            .insert(var, val);
     }
 
     fn get_var(&self, name: &str) -> Option<ValueId> {
+        let var = self.lookup_var(name)?;
         self.var_defs
             .get(&self.current_bb)
-            .and_then(|defs| defs.get(name).copied())
+            .and_then(|defs| defs.get(&var).copied())
+    }
+
+    /// Assign to a local, or store through the closure environment for a captured variable.
+    /// Captured variables are reloaded on every read, so there is no local copy to update.
+    fn assign_var(&mut self, name: &str, target_span: Span, val: ValueId, span: Span) {
+        if let Some(var) = self.lookup_var(name) {
+            self.set_var(var, val);
+        } else if let Some(ResolvedVar::Upvalue { upvalue_index, .. }) =
+            self.resolved.var_resolutions.get(&target_span)
+        {
+            self.emit_void_inst(
+                SsaOp::StoreUpvalue {
+                    index: *upvalue_index,
+                    val,
+                },
+                span,
+            );
+        }
+    }
+
+    fn goto(&mut self, from: BlockId, to: BlockId, span: Span) {
+        self.current_func.block_mut(from).terminator = SsaTerminator::Goto(to, span);
+        self.current_func.block_mut(to).predecessors.push(from);
+    }
+
+    /// Define the variables visible at `join_bb`, adding a phi for each variable of
+    /// `scope_bb` whose value differs between the predecessors.
+    fn join_vars(&mut self, scope_bb: BlockId, preds: &[BlockId], join_bb: BlockId, span: Span) {
+        let mut defs = self.var_defs[&scope_bb].clone();
+        for (var, def) in defs.iter_mut() {
+            let incoming: Vec<(BlockId, ValueId)> = preds
+                .iter()
+                .map(|pred| (*pred, self.var_defs[pred][var]))
+                .collect();
+            let Some(&(_, first)) = incoming.first() else {
+                continue;
+            };
+            *def = if incoming.iter().all(|(_, val)| *val == first) {
+                first
+            } else {
+                let name = self.var_names[var.0].clone();
+                let dst = self.current_func.new_value(Some(name), span);
+                self.current_func.block_mut(join_bb).phis.push(Phi {
+                    dst,
+                    incoming,
+                    span,
+                });
+                dst
+            };
+        }
+        self.var_defs.insert(join_bb, defs);
+    }
+
+    /// Enter a loop header, creating a phi value for each variable the loop may assign.
+    /// `finish_loop_header` adds the phis once every back edge is known.
+    fn begin_loop_header(
+        &mut self,
+        pre_loop_bb: BlockId,
+        header_bb: BlockId,
+        assigned: &BTreeSet<VarId>,
+        span: Span,
+    ) -> Vec<(VarId, ValueId)> {
+        self.goto(pre_loop_bb, header_bb, span);
+        let mut defs = self.var_defs[&pre_loop_bb].clone();
+        let mut phis = Vec::new();
+        for var in assigned {
+            if let Some(def) = defs.get_mut(var) {
+                let name = self.var_names[var.0].clone();
+                *def = self.current_func.new_value(Some(name), span);
+                phis.push((*var, *def));
+            }
+        }
+        self.var_defs.insert(header_bb, defs);
+        self.current_bb = header_bb;
+        phis
+    }
+
+    fn finish_loop_header(&mut self, header_bb: BlockId, phis: Vec<(VarId, ValueId)>, span: Span) {
+        let preds = self.current_func.block(header_bb).predecessors.clone();
+        for (var, dst) in phis {
+            let incoming = preds
+                .iter()
+                .map(|pred| (*pred, self.var_defs[pred][&var]))
+                .collect();
+            self.current_func.block_mut(header_bb).phis.push(Phi {
+                dst,
+                incoming,
+                span,
+            });
+        }
+    }
+
+    /// Lower a loop body in the current block, returning the blocks that `break` out of it.
+    fn lower_loop_body(
+        &mut self,
+        body: &Block,
+        header_bb: BlockId,
+        exit_bb: BlockId,
+        span: Span,
+    ) -> Vec<BlockId> {
+        self.loop_stack.push(LoopCtx {
+            header_bb,
+            exit_bb,
+            break_bbs: Vec::new(),
+        });
+        let outer_envs = self.env_cache.clone();
+        self.lower_block(body);
+        self.env_cache = outer_envs;
+        let loop_ctx = self.loop_stack.pop().unwrap();
+
+        if !self.current_func.block(self.current_bb).is_terminated() {
+            self.goto(self.current_bb, header_bb, span);
+        }
+        loop_ctx.break_bbs
     }
 
     fn new_block(&mut self, label: impl Into<String>) -> BlockId {
         let id = self.current_func.new_block(label);
-        self.var_defs.insert(id, HashMap::new());
+        self.var_defs.insert(id, BTreeMap::new());
         id
     }
 
@@ -152,6 +292,13 @@ impl<'a> SsaBuilder<'a> {
     }
 
     pub fn lower_block(&mut self, block: &Block) -> Option<ValueId> {
+        self.scopes.push(HashMap::new());
+        let result = self.lower_block_contents(block);
+        self.scopes.pop();
+        result
+    }
+
+    fn lower_block_contents(&mut self, block: &Block) -> Option<ValueId> {
         for stmt in &block.stmts {
             self.lower_stmt(stmt);
             if self.current_func.block(self.current_bb).is_terminated() {
@@ -176,24 +323,13 @@ impl<'a> SsaBuilder<'a> {
         match stmt {
             Stmt::Let { name, init, .. } | Stmt::Const { name, init, .. } => {
                 let val = self.lower_expr(init);
-                self.set_var(name, val);
+                self.declare_var(name, val);
             }
             Stmt::Assign { target, val, span } => {
                 let rhs_val = self.lower_expr(val);
                 match target {
                     Expr::Ident(name, target_span) => {
-                        if let Some(ResolvedVar::Upvalue { upvalue_index, .. }) =
-                            self.resolved.var_resolutions.get(target_span)
-                        {
-                            self.emit_void_inst(
-                                SsaOp::StoreUpvalue {
-                                    index: *upvalue_index,
-                                    val: rhs_val,
-                                },
-                                *span,
-                            );
-                        }
-                        self.set_var(name, rhs_val);
+                        self.assign_var(name, *target_span, rhs_val, *span);
                     }
                     Expr::FieldAccess { base, field, .. } => {
                         let base_val = self.lower_expr(base);
@@ -236,18 +372,7 @@ impl<'a> SsaBuilder<'a> {
                             Some(name.clone()),
                             *span,
                         );
-                        if let Some(ResolvedVar::Upvalue { upvalue_index, .. }) =
-                            self.resolved.var_resolutions.get(target_span)
-                        {
-                            self.emit_void_inst(
-                                SsaOp::StoreUpvalue {
-                                    index: *upvalue_index,
-                                    val: new_val,
-                                },
-                                *span,
-                            );
-                        }
-                        self.set_var(name, new_val);
+                        self.assign_var(name, *target_span, new_val, *span);
                     }
                     _ => {}
                 }
@@ -258,90 +383,53 @@ impl<'a> SsaBuilder<'a> {
                 let body_bb = self.new_block("while_body");
                 let exit_bb = self.new_block("while_exit");
 
-                // Jump from pre-loop to header
-                self.current_func.block_mut(pre_loop_bb).terminator =
-                    SsaTerminator::Goto(header_bb, *span);
-                self.current_func
-                    .block_mut(header_bb)
-                    .predecessors
-                    .push(pre_loop_bb);
+                let mut assigned = self.collect_assigned_vars_in_block(body);
+                self.collect_assigned_vars_in_expr(cond, &mut assigned);
+                let phis = self.begin_loop_header(pre_loop_bb, header_bb, &assigned, *span);
 
-                // Find variables potentially modified in while body
-                let modified_vars = self.collect_assigned_vars_in_block(body);
-
-                // Create phis in header for modified variables
-                let mut phi_placeholders = HashMap::new();
-                for var_name in &modified_vars {
-                    if let Some(incoming_val) = self.var_defs[&pre_loop_bb].get(var_name).copied() {
-                        let phi_dst = self.current_func.new_value(Some(var_name.clone()), *span);
-                        phi_placeholders.insert(var_name.clone(), (phi_dst, incoming_val));
-                    }
-                }
-
-                // In header_bb, set variable values to phi destinations
-                let mut header_defs = self.var_defs[&pre_loop_bb].clone();
-                for (var_name, (phi_dst, _)) in &phi_placeholders {
-                    header_defs.insert(var_name.clone(), *phi_dst);
-                }
-                self.var_defs.insert(header_bb, header_defs);
-
-                // Lower condition in header_bb
-                self.current_bb = header_bb;
+                // Lowering the condition may add blocks, so it can end outside header_bb
                 let cond_val = self.lower_expr(cond);
-                self.current_func.block_mut(header_bb).terminator = SsaTerminator::Branch {
-                    cond: cond_val,
-                    then_bb: body_bb,
-                    else_bb: exit_bb,
-                    span: *span,
-                };
+                let cond_end_bb = self.current_bb;
+                let cond_defs = self.var_defs[&cond_end_bb].clone();
+
+                // Lower loop body in body_bb
                 self.current_func
                     .block_mut(body_bb)
                     .predecessors
-                    .push(header_bb);
-                self.current_func
-                    .block_mut(exit_bb)
-                    .predecessors
-                    .push(header_bb);
-
-                // Lower loop body in body_bb
+                    .push(cond_end_bb);
+                self.var_defs.insert(body_bb, cond_defs.clone());
                 self.current_bb = body_bb;
-                let body_init_defs = self.var_defs[&header_bb].clone();
-                self.var_defs.insert(body_bb, body_init_defs);
+                let mut exits = self.lower_loop_body(body, header_bb, exit_bb, *span);
+                self.finish_loop_header(header_bb, phis, *span);
 
-                self.loop_stack.push(LoopCtx {
-                    header_bb,
-                    exit_bb,
-                    break_bbs: Vec::new(),
-                });
-                self.lower_block(body);
-                let _loop_ctx = self.loop_stack.pop().unwrap();
-
-                let body_end_bb = self.current_bb;
-                if !self.current_func.block(body_end_bb).is_terminated() {
-                    self.current_func.block_mut(body_end_bb).terminator =
-                        SsaTerminator::Goto(header_bb, *span);
+                // With a `break`, the exit joins several edges. Give the condition its own
+                // block on that edge, because a branch has nowhere to put phi moves.
+                let else_bb = if exits.is_empty() {
                     self.current_func
-                        .block_mut(header_bb)
+                        .block_mut(exit_bb)
                         .predecessors
-                        .push(body_end_bb);
-                }
+                        .push(cond_end_bb);
+                    exits.push(cond_end_bb);
+                    exit_bb
+                } else {
+                    let done_bb = self.new_block("while_done");
+                    self.current_func
+                        .block_mut(done_bb)
+                        .predecessors
+                        .push(cond_end_bb);
+                    self.var_defs.insert(done_bb, cond_defs);
+                    self.goto(done_bb, exit_bb, *span);
+                    exits.push(done_bb);
+                    done_bb
+                };
+                self.current_func.block_mut(cond_end_bb).terminator = SsaTerminator::Branch {
+                    cond: cond_val,
+                    then_bb: body_bb,
+                    else_bb,
+                    span: *span,
+                };
 
-                // Complete the phis in header_bb with back-edge values
-                for (var_name, (phi_dst, pre_val)) in phi_placeholders {
-                    let back_val = self.var_defs[&body_end_bb]
-                        .get(&var_name)
-                        .copied()
-                        .unwrap_or(pre_val);
-                    self.current_func.block_mut(header_bb).phis.push(Phi {
-                        dst: phi_dst,
-                        incoming: vec![(pre_loop_bb, pre_val), (body_end_bb, back_val)],
-                        span: *span,
-                    });
-                }
-
-                // In exit_bb, inherit definitions from header_bb
-                let exit_defs = self.var_defs[&header_bb].clone();
-                self.var_defs.insert(exit_bb, exit_defs);
+                self.join_vars(header_bb, &exits, exit_bb, *span);
                 self.current_bb = exit_bb;
             }
             Stmt::Loop { body, span } => {
@@ -349,58 +437,25 @@ impl<'a> SsaBuilder<'a> {
                 let body_bb = self.new_block("loop_body");
                 let exit_bb = self.new_block("loop_exit");
 
-                self.current_func.block_mut(pre_loop_bb).terminator =
-                    SsaTerminator::Goto(body_bb, *span);
-                self.current_func
-                    .block_mut(body_bb)
-                    .predecessors
-                    .push(pre_loop_bb);
+                let assigned = self.collect_assigned_vars_in_block(body);
+                let phis = self.begin_loop_header(pre_loop_bb, body_bb, &assigned, *span);
+                let exits = self.lower_loop_body(body, body_bb, exit_bb, *span);
+                self.finish_loop_header(body_bb, phis, *span);
 
-                self.current_bb = body_bb;
-                let body_defs = self.var_defs[&pre_loop_bb].clone();
-                self.var_defs.insert(body_bb, body_defs);
-
-                self.loop_stack.push(LoopCtx {
-                    header_bb: body_bb,
-                    exit_bb,
-                    break_bbs: Vec::new(),
-                });
-                self.lower_block(body);
-                let _loop_ctx = self.loop_stack.pop().unwrap();
-
-                if !self.current_func.block(self.current_bb).is_terminated() {
-                    self.current_func.block_mut(self.current_bb).terminator =
-                        SsaTerminator::Goto(body_bb, *span);
-                    self.current_func
-                        .block_mut(body_bb)
-                        .predecessors
-                        .push(self.current_bb);
-                }
-
+                self.join_vars(pre_loop_bb, &exits, exit_bb, *span);
                 self.current_bb = exit_bb;
             }
             Stmt::Break(span) => {
                 if let Some(ctx) = self.loop_stack.last_mut() {
                     let exit_bb = ctx.exit_bb;
-                    let break_bb = self.current_bb;
-                    ctx.break_bbs.push(break_bb);
-                    self.current_func.block_mut(break_bb).terminator =
-                        SsaTerminator::Goto(exit_bb, *span);
-                    self.current_func
-                        .block_mut(exit_bb)
-                        .predecessors
-                        .push(break_bb);
+                    ctx.break_bbs.push(self.current_bb);
+                    self.goto(self.current_bb, exit_bb, *span);
                 }
             }
             Stmt::Continue(span) => {
                 if let Some(ctx) = self.loop_stack.last() {
                     let header_bb = ctx.header_bb;
-                    self.current_func.block_mut(self.current_bb).terminator =
-                        SsaTerminator::Goto(header_bb, *span);
-                    self.current_func
-                        .block_mut(header_bb)
-                        .predecessors
-                        .push(self.current_bb);
+                    self.goto(self.current_bb, header_bb, *span);
                 }
             }
             Stmt::Return { val, span } => {
@@ -668,6 +723,7 @@ impl<'a> SsaBuilder<'a> {
                     .push(pre_if_bb);
 
                 // Lower then branch
+                let outer_envs = self.env_cache.clone();
                 self.current_bb = then_bb;
                 let then_init_defs = self.var_defs[&pre_if_bb].clone();
                 self.var_defs.insert(then_bb, then_init_defs);
@@ -675,15 +731,11 @@ impl<'a> SsaBuilder<'a> {
                 let then_end_bb = self.current_bb;
                 let then_reaches_merge = !self.current_func.block(then_end_bb).is_terminated();
                 if then_reaches_merge {
-                    self.current_func.block_mut(then_end_bb).terminator =
-                        SsaTerminator::Goto(merge_bb, span);
-                    self.current_func
-                        .block_mut(merge_bb)
-                        .predecessors
-                        .push(then_end_bb);
+                    self.goto(then_end_bb, merge_bb, span);
                 }
 
                 // Lower else branch
+                self.env_cache = outer_envs.clone();
                 self.current_bb = else_bb;
                 let else_init_defs = self.var_defs[&pre_if_bb].clone();
                 self.var_defs.insert(else_bb, else_init_defs);
@@ -695,16 +747,12 @@ impl<'a> SsaBuilder<'a> {
                 let else_end_bb = self.current_bb;
                 let else_reaches_merge = !self.current_func.block(else_end_bb).is_terminated();
                 if else_reaches_merge {
-                    self.current_func.block_mut(else_end_bb).terminator =
-                        SsaTerminator::Goto(merge_bb, span);
-                    self.current_func
-                        .block_mut(merge_bb)
-                        .predecessors
-                        .push(else_end_bb);
+                    self.goto(else_end_bb, merge_bb, span);
                 }
 
+                self.env_cache = outer_envs;
+
                 // In merge_bb, insert phis for modified variables
-                let mut merge_defs = self.var_defs[&pre_if_bb].clone();
                 let live_ends: Vec<BlockId> = [
                     (then_reaches_merge, then_end_bb),
                     (else_reaches_merge, else_end_bb),
@@ -712,41 +760,7 @@ impl<'a> SsaBuilder<'a> {
                 .into_iter()
                 .filter_map(|(reaches_merge, block)| reaches_merge.then_some(block))
                 .collect();
-                let all_vars: HashSet<String> = live_ends
-                    .iter()
-                    .flat_map(|block| self.var_defs[block].keys().cloned())
-                    .collect();
-
-                for var_name in all_vars {
-                    let incoming: Vec<(BlockId, ValueId)> = live_ends
-                        .iter()
-                        .filter_map(|block| {
-                            self.var_defs[block]
-                                .get(&var_name)
-                                .copied()
-                                .map(|value| (*block, value))
-                        })
-                        .collect();
-                    match incoming.as_slice() {
-                        [(_, value)] => {
-                            merge_defs.insert(var_name, *value);
-                        }
-                        [(_, first), (_, second)] if first != second => {
-                            let phi_dst = self.current_func.new_value(Some(var_name.clone()), span);
-                            self.current_func.block_mut(merge_bb).phis.push(Phi {
-                                dst: phi_dst,
-                                incoming,
-                                span,
-                            });
-                            merge_defs.insert(var_name, phi_dst);
-                        }
-                        [(_, value), ..] => {
-                            merge_defs.insert(var_name, *value);
-                        }
-                        [] => {}
-                    }
-                }
-                self.var_defs.insert(merge_bb, merge_defs);
+                self.join_vars(pre_if_bb, &live_ends, merge_bb, span);
                 self.current_bb = merge_bb;
 
                 if live_ends.is_empty() {
@@ -800,6 +814,7 @@ impl<'a> SsaBuilder<'a> {
 
                 let mut ssa_arms = Vec::new();
                 let mut arm_results = Vec::new();
+                let outer_envs = self.env_cache.clone();
 
                 for arm in arms {
                     let arm_bb = self.new_block("match_arm");
@@ -808,16 +823,14 @@ impl<'a> SsaBuilder<'a> {
                         .predecessors
                         .push(pre_match_bb);
 
-                    let mut arm_defs = self.var_defs[&pre_match_bb].clone();
+                    let arm_defs = self.var_defs[&pre_match_bb].clone();
+                    self.var_defs.insert(arm_bb, arm_defs);
+                    self.current_bb = arm_bb;
+                    self.scopes.push(HashMap::new());
                     let mut bindings = Vec::new();
 
                     // Collect pattern bindings and create SSA values for them
-                    self.collect_pattern_bindings_into_ssa(
-                        &arm.pattern,
-                        &mut bindings,
-                        &mut arm_defs,
-                    );
-                    self.var_defs.insert(arm_bb, arm_defs);
+                    self.collect_pattern_bindings_into_ssa(&arm.pattern, &mut bindings);
 
                     ssa_arms.push(SsaMatchArm {
                         pattern: arm.pattern.clone(),
@@ -826,27 +839,24 @@ impl<'a> SsaBuilder<'a> {
                     });
 
                     // Lower arm body in arm_bb
-                    self.current_bb = arm_bb;
                     let body_res = self.lower_expr(&arm.body);
+                    self.scopes.pop();
+                    self.env_cache = outer_envs.clone();
                     let arm_end_bb = self.current_bb;
                     if !self.current_func.block(arm_end_bb).is_terminated() {
-                        self.current_func.block_mut(arm_end_bb).terminator =
-                            SsaTerminator::Goto(exit_bb, span);
-                        self.current_func
-                            .block_mut(exit_bb)
-                            .predecessors
-                            .push(arm_end_bb);
+                        self.goto(arm_end_bb, exit_bb, span);
                         arm_results.push((arm_end_bb, body_res));
                     }
                 }
 
-                // In default_bb: unreachable or panic
+                // In default_bb: no arm matched, so carry on with every variable unchanged
                 self.current_func
                     .block_mut(default_bb)
                     .predecessors
                     .push(pre_match_bb);
-                self.current_func.block_mut(default_bb).terminator =
-                    SsaTerminator::Unreachable(span);
+                let default_defs = self.var_defs[&pre_match_bb].clone();
+                self.var_defs.insert(default_bb, default_defs);
+                self.goto(default_bb, exit_bb, span);
 
                 // Terminate pre_match_bb with SsaTerminator::Match
                 self.current_func.block_mut(pre_match_bb).terminator = SsaTerminator::Match {
@@ -856,11 +866,12 @@ impl<'a> SsaBuilder<'a> {
                     span,
                 };
 
-                // In exit_bb, if arms produced values, join with a Phi
+                // In exit_bb, join the variables the arms assigned
+                let exits = self.current_func.block(exit_bb).predecessors.clone();
+                self.join_vars(pre_match_bb, &exits, exit_bb, span);
                 self.current_bb = exit_bb;
-                let exit_defs = self.var_defs[&pre_match_bb].clone();
-                self.var_defs.insert(exit_bb, exit_defs);
 
+                // If arms produced values, join with a Phi
                 if !arm_results.is_empty() {
                     let res_val = self
                         .current_func
@@ -993,49 +1004,48 @@ impl<'a> SsaBuilder<'a> {
         &mut self,
         pat: &PatternNode,
         bindings: &mut Vec<(String, ValueId)>,
-        defs: &mut HashMap<String, ValueId>,
     ) {
         let span = pat.span();
         match pat {
             PatternNode::Bind(name, _) => {
                 let val = self.current_func.new_value(Some(name.clone()), span);
                 bindings.push((name.clone(), val));
-                defs.insert(name.clone(), val);
+                self.declare_var(name, val);
             }
             PatternNode::Tuple(pats, _) => {
                 for p in pats {
-                    self.collect_pattern_bindings_into_ssa(p, bindings, defs);
+                    self.collect_pattern_bindings_into_ssa(p, bindings);
                 }
             }
             PatternNode::Struct { fields, .. } => {
                 for field in fields {
                     match field.clone() {
                         StructPatternNode::KeyValue { value, .. } => {
-                            self.collect_pattern_bindings_into_ssa(&value, bindings, defs);
+                            self.collect_pattern_bindings_into_ssa(&value, bindings);
                         }
                         StructPatternNode::Shorthand { key, span } => {
                             let val = self.current_func.new_value(Some(key.clone()), span);
                             bindings.push((key.clone(), val));
-                            defs.insert(key.clone(), val);
+                            self.declare_var(&key, val);
                         }
                     }
                 }
             }
             PatternNode::EnumVariant { args, .. } => {
                 for arg in args {
-                    self.collect_pattern_bindings_into_ssa(arg, bindings, defs);
+                    self.collect_pattern_bindings_into_ssa(arg, bindings);
                 }
             }
             PatternNode::Array { segments, .. } => {
                 for seg in segments {
                     match seg {
                         PatternSegment::Element(p) => {
-                            self.collect_pattern_bindings_into_ssa(p, bindings, defs);
+                            self.collect_pattern_bindings_into_ssa(p, bindings);
                         }
                         PatternSegment::BindList(name, seg_span) => {
                             let val = self.current_func.new_value(Some(name.clone()), *seg_span);
                             bindings.push((name.clone(), val));
-                            defs.insert(name.clone(), val);
+                            self.declare_var(name, val);
                         }
                         PatternSegment::WildcardList(_) => {}
                     }
@@ -1045,22 +1055,35 @@ impl<'a> SsaBuilder<'a> {
         }
     }
 
-    fn collect_assigned_vars_in_block(&self, block: &Block) -> HashSet<String> {
-        let mut set = HashSet::new();
+    /// Variables from the current scopes that running `block` may assign.
+    fn collect_assigned_vars_in_block(&self, block: &Block) -> BTreeSet<VarId> {
+        let mut set = BTreeSet::new();
         for stmt in &block.stmts {
             match stmt {
-                Stmt::Assign { target, .. } | Stmt::AugAssign { target, .. } => {
-                    if let Expr::Ident(name, _) = target {
-                        set.insert(name.clone());
-                    }
+                Stmt::Let { init, .. } | Stmt::Const { init, .. } => {
+                    self.collect_assigned_vars_in_expr(init, &mut set);
                 }
-                Stmt::While { body, .. } | Stmt::Loop { body, .. } => {
+                Stmt::Assign { target, val, .. } | Stmt::AugAssign { target, val, .. } => {
+                    if let Expr::Ident(name, _) = target {
+                        set.extend(self.lookup_var(name));
+                    }
+                    self.collect_assigned_vars_in_expr(target, &mut set);
+                    self.collect_assigned_vars_in_expr(val, &mut set);
+                }
+                Stmt::While { cond, body, .. } => {
+                    self.collect_assigned_vars_in_expr(cond, &mut set);
                     set.extend(self.collect_assigned_vars_in_block(body));
                 }
-                Stmt::Expr(expr) => {
-                    self.collect_assigned_vars_in_expr(expr, &mut set);
+                Stmt::Loop { body, .. } => {
+                    set.extend(self.collect_assigned_vars_in_block(body));
                 }
-                _ => {}
+                Stmt::Return { val, .. } => {
+                    if let Some(val) = val {
+                        self.collect_assigned_vars_in_expr(val, &mut set);
+                    }
+                }
+                Stmt::Break(_) | Stmt::Continue(_) => {}
+                Stmt::Expr(expr) => self.collect_assigned_vars_in_expr(expr, &mut set),
             }
         }
         if let Some(ref tail) = block.tail_expr {
@@ -1069,27 +1092,69 @@ impl<'a> SsaBuilder<'a> {
         set
     }
 
-    fn collect_assigned_vars_in_expr(&self, expr: &Expr, set: &mut HashSet<String>) {
+    fn collect_assigned_vars_in_expr(&self, expr: &Expr, set: &mut BTreeSet<VarId>) {
         match expr {
+            Expr::Literal(..) | Expr::Ident(..) | Expr::Atom(..) | Expr::Receive(_) => {}
+            // A lambda body runs later and assigns through its own environment
+            Expr::Lambda { .. } => {}
+            Expr::InterpolatedString(parts, _) => {
+                for part in parts {
+                    if let StringPart::Expr(e) = part {
+                        self.collect_assigned_vars_in_expr(e, set);
+                    }
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                self.collect_assigned_vars_in_expr(left, set);
+                self.collect_assigned_vars_in_expr(right, set);
+            }
+            Expr::Unary { operand, .. } => self.collect_assigned_vars_in_expr(operand, set),
+            Expr::Call { callee, args, .. } | Expr::Spawn { callee, args, .. } => {
+                self.collect_assigned_vars_in_expr(callee, set);
+                for arg in args {
+                    self.collect_assigned_vars_in_expr(arg, set);
+                }
+            }
+            Expr::FieldAccess { base, .. } => self.collect_assigned_vars_in_expr(base, set),
+            Expr::Index { base, index, .. } => {
+                self.collect_assigned_vars_in_expr(base, set);
+                self.collect_assigned_vars_in_expr(index, set);
+            }
+            Expr::ArrayLit(items, _) | Expr::TupleLit(items, _) => {
+                for item in items {
+                    self.collect_assigned_vars_in_expr(item, set);
+                }
+            }
+            Expr::RecordLit(fields, _) => {
+                for (_, item) in fields {
+                    self.collect_assigned_vars_in_expr(item, set);
+                }
+            }
+            Expr::Block(b) => set.extend(self.collect_assigned_vars_in_block(b)),
             Expr::If {
+                cond,
                 then_branch,
                 else_branch,
                 ..
             } => {
+                self.collect_assigned_vars_in_expr(cond, set);
                 set.extend(self.collect_assigned_vars_in_block(then_branch));
                 if let Some(eb) = else_branch {
                     set.extend(self.collect_assigned_vars_in_block(eb));
                 }
             }
-            Expr::Match { arms, .. } => {
+            Expr::Match { target, arms, .. } => {
+                self.collect_assigned_vars_in_expr(target, set);
                 for arm in arms {
                     self.collect_assigned_vars_in_expr(&arm.body, set);
                 }
             }
-            Expr::Block(b) => {
-                set.extend(self.collect_assigned_vars_in_block(b));
+            Expr::Send {
+                receiver, message, ..
+            } => {
+                self.collect_assigned_vars_in_expr(receiver, set);
+                self.collect_assigned_vars_in_expr(message, set);
             }
-            _ => {}
         }
     }
 }

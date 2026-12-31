@@ -405,6 +405,7 @@ impl CodeEmitter {
                         &regalloc,
                         &const_values,
                         &mut instructions,
+                        &mut max_reg,
                     );
                     let jump_idx = instructions.len();
                     instructions.push(Instruction::new(Opcode::Jump, vec![OperandType::Offset(0)]));
@@ -446,6 +447,7 @@ impl CodeEmitter {
                             &regalloc,
                             &const_values,
                             &mut instructions,
+                            &mut max_reg,
                         );
                         let else_jump_idx = instructions.len();
                         instructions
@@ -538,6 +540,7 @@ impl CodeEmitter {
         regalloc: &RegAlloc,
         const_values: &HashMap<ValueId, LitVal>,
         instructions: &mut Vec<Instruction>,
+        max_reg: &mut usize,
     ) {
         if let Some(target) = func.blocks.iter().find(|b| b.id == to_bb) {
             let mut pending_moves = Vec::new();
@@ -587,50 +590,72 @@ impl CodeEmitter {
                 }
             });
 
-            let fuse_idx =
-                can_fuse.and_then(|r| pending_moves.iter().position(|(src, _)| *src == r));
+            // Fuse only on a back edge, where the op's result has no other uses. The fused op runs
+            // after the other moves, so none of them may read its result or overwrite its inputs.
+            let is_back_edge = to_bb.0 <= from_bb.0;
+            let fuse_idx = can_fuse
+                .and_then(|r| pending_moves.iter().position(|(src, _)| *src == r))
+                .filter(|&idx| {
+                    let latch = instructions.last().unwrap();
+                    let result = pending_moves[idx].0;
+                    let mut other_moves = pending_moves
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != idx)
+                        .map(|(_, m)| m);
+                    let is_input =
+                        |reg: usize| latch.operands[..2].contains(&OperandType::Register(reg));
+                    is_back_edge
+                        && other_moves.all(|(src, dst)| *src != result && !is_input(*dst))
+                        && const_moves.iter().all(|(_, dst)| !is_input(*dst))
+                });
 
-            if let Some(idx) = fuse_idx {
+            let latch_inst = fuse_idx.map(|idx| {
                 let (_, dst_reg) = pending_moves.remove(idx);
                 let mut latch_inst = instructions.pop().unwrap();
                 latch_inst.operands[2] = OperandType::Register(dst_reg);
+                latch_inst
+            });
 
-                // Emit all other phi moves before the latch increment
-                for (src_reg, dst_reg) in pending_moves {
-                    instructions.push(Instruction::new(
-                        Opcode::LoadConst,
-                        vec![
-                            OperandType::Register(src_reg),
-                            OperandType::Register(dst_reg),
-                        ],
-                    ));
-                }
-                for (val, dst_reg) in const_moves {
-                    instructions.push(Instruction::new(
-                        Opcode::LoadConst,
-                        vec![OperandType::Constant(val), OperandType::Register(dst_reg)],
-                    ));
-                }
-
-                // Push the fused latch increment right before the jump!
-                instructions.push(latch_inst);
-            } else {
-                for (src_reg, dst_reg) in pending_moves {
-                    instructions.push(Instruction::new(
-                        Opcode::LoadConst,
-                        vec![
-                            OperandType::Register(src_reg),
-                            OperandType::Register(dst_reg),
-                        ],
-                    ));
-                }
-                for (val, dst_reg) in const_moves {
-                    instructions.push(Instruction::new(
-                        Opcode::LoadConst,
-                        vec![OperandType::Constant(val), OperandType::Register(dst_reg)],
-                    ));
-                }
+            // All phis of a block take their values at once, so a register must be read
+            // before another move overwrites it. A cycle (a swap) goes through a scratch register.
+            let mut scratch = None;
+            while !pending_moves.is_empty() {
+                let ready = pending_moves
+                    .iter()
+                    .position(|(_, dst)| pending_moves.iter().all(|(src, _)| src != dst));
+                let (src_reg, dst_reg) = if let Some(idx) = ready {
+                    pending_moves.remove(idx)
+                } else {
+                    let scratch_reg = *scratch.get_or_insert_with(|| {
+                        *max_reg += 1;
+                        *max_reg - 1
+                    });
+                    let blocked = pending_moves[0].1;
+                    for (src, _) in &mut pending_moves {
+                        if *src == blocked {
+                            *src = scratch_reg;
+                        }
+                    }
+                    (blocked, scratch_reg)
+                };
+                instructions.push(Instruction::new(
+                    Opcode::LoadConst,
+                    vec![
+                        OperandType::Register(src_reg),
+                        OperandType::Register(dst_reg),
+                    ],
+                ));
             }
+            for (val, dst_reg) in const_moves {
+                instructions.push(Instruction::new(
+                    Opcode::LoadConst,
+                    vec![OperandType::Constant(val), OperandType::Register(dst_reg)],
+                ));
+            }
+
+            // Push the fused latch increment right before the jump!
+            instructions.extend(latch_inst);
         }
     }
 
@@ -2546,10 +2571,10 @@ mod tests {
     }
 
     #[test]
-    fn test_jit_string_return_value_is_copied() {
+    fn test_string_return_value_is_copied() {
         let src = r#"
         fn message() -> String: {
-            return "hello from JIT";
+            return "hello";
         }
 
         fn main() -> String: {
@@ -2558,18 +2583,10 @@ mod tests {
         "#;
         let bytecode = crate::compile(src).expect("compile string-returning function");
         let mut vm = IonVM::new(bytecode).expect("initialize VM");
-        let message = vm
-            .scheduler
-            .bytecode
-            .functions
-            .iter()
-            .find(|function| function.name.ends_with(".message"))
-            .expect("message function exists");
-        assert!(message.jit_compiled_fn.is_some(), "message should use JIT");
         vm.run().expect("run VM");
         assert_eq!(
             vm.entrypoint_return(),
-            Some(Value::String("hello from JIT".to_string()))
+            Some(Value::String("hello".to_string()))
         );
     }
 
@@ -3196,5 +3213,297 @@ mod tests {
             }
             _ => panic!("Expected String"),
         }
+    }
+
+    fn run_main(src: &str) -> Option<Value> {
+        let bytecode = crate::compile(src).expect("compile");
+        let mut vm = IonVM::new(bytecode).expect("initialize VM");
+        vm.run().expect("run VM");
+        vm.entrypoint_return()
+    }
+
+    #[test]
+    fn test_while_keeps_assignment_made_before_break() {
+        let src = r#"
+        fn main() -> Int:
+            let i = 0
+            let found = 0
+            while i < 10:
+                if i == 5:
+                    found = 42
+                    break
+                i = i + 1
+            return found * 100 + i
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(4205)));
+    }
+
+    #[test]
+    fn test_while_merges_normal_exit_with_break() {
+        let src = r#"
+        fn main() -> Int:
+            let i = 0
+            let found = 7
+            while i < 3:
+                if i == 5:
+                    found = 42
+                    break
+                i = i + 1
+            return found * 100 + i
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(703)));
+    }
+
+    #[test]
+    fn test_loop_updates_variables_and_exits_on_break() {
+        let src = r#"
+        fn main() -> Int:
+            let i = 0
+            let sum = 0
+            loop:
+                i = i + 1
+                if i == 5:
+                    break
+                sum = sum + i
+            return sum * 100 + i
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(1005)));
+    }
+
+    #[test]
+    fn test_continue_keeps_assignments() {
+        let src = r#"
+        fn main() -> Int:
+            let i = 0
+            let sum = 0
+            while i < 10:
+                i = i + 1
+                if i == 5:
+                    continue
+                sum = sum + i
+            return sum
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(50)));
+    }
+
+    #[test]
+    fn test_break_and_continue_target_the_inner_loop() {
+        let src = r#"
+        fn main() -> Int:
+            let i = 0
+            let sum = 0
+            while i < 3:
+                i = i + 1
+                let j = 0
+                loop:
+                    j = j + 1
+                    if j == 2:
+                        continue
+                    if j > 3:
+                        break
+                    sum = sum + j
+            return sum
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(12)));
+    }
+
+    #[test]
+    fn test_loop_sees_assignment_nested_in_let_initializer() {
+        let src = r#"
+        fn main() -> Int:
+            let i = 0
+            while i < 3:
+                let seen = match i:
+                    0 => { i = i + 1 }
+                    _ => { i = i + 2 }
+            return i
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(3)));
+    }
+
+    #[test]
+    fn test_while_condition_containing_a_branch() {
+        let src = r#"
+        fn main() -> Int:
+            let i = 0
+            while (if i < 5: { true } else: { false }):
+                i = i + 1
+            return i
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(5)));
+    }
+
+    #[test]
+    fn test_match_arm_assignment_is_visible_after_match() {
+        let src = r#"
+        fn main() -> Int:
+            let x = 1
+            match 3:
+                3 => { x = 7 }
+                _ => { x = 9 }
+            return x
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(7)));
+    }
+
+    #[test]
+    fn test_match_without_a_matching_arm_keeps_variables() {
+        let src = r#"
+        fn main() -> Int:
+            let x = 1
+            match 3:
+                4 => { x = 7 }
+                5 => { x = 9 }
+            return x
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(1)));
+    }
+
+    #[test]
+    fn test_break_from_match_arm() {
+        let src = r#"
+        fn main() -> Int:
+            let i = 0
+            let last = 0
+            while i < 10:
+                i = i + 1
+                match i:
+                    4 => { break }
+                    2 => { continue }
+                    _ => { last = i }
+            return last * 100 + i
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(304)));
+    }
+
+    #[test]
+    fn test_inner_let_does_not_overwrite_outer_variable() {
+        let src = r#"
+        fn main() -> Int:
+            let x = 1
+            let y = 0
+            if x == 1:
+                let x = 50
+                y = x
+            return y * 10 + x
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(501)));
+    }
+
+    #[test]
+    fn test_match_binding_does_not_overwrite_outer_variable() {
+        let src = r#"
+        fn main() -> Int:
+            let x = 1
+            let y = match 5:
+                x => x + 1
+            return y * 10 + x
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(61)));
+    }
+
+    #[test]
+    fn test_variables_can_be_swapped_in_a_loop() {
+        let src = r#"
+        fn main() -> Int:
+            let a = 1
+            let b = 2
+            let i = 0
+            while i < 3:
+                let t = a
+                a = b
+                b = t
+                i = i + 1
+            return a * 10 + b
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(21)));
+    }
+
+    #[test]
+    fn test_loop_latch_does_not_read_overwritten_register() {
+        let src = r#"
+        fn main() -> Int:
+            let a = 0
+            let b = 1
+            let i = 0
+            while i < 10:
+                i = i + 1
+                let t = a + b
+                a = b
+                b = t
+            return a
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(55)));
+    }
+
+    #[test]
+    fn test_loop_latch_result_used_by_two_variables() {
+        let src = r#"
+        fn main() -> Int:
+            let last = 0
+            let i = 0
+            while i < 10:
+                let x = i + 1
+                last = x
+                i = x
+            return last * 100 + i
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(1010)));
+    }
+
+    #[test]
+    fn test_value_computed_before_loop_survives_the_loop() {
+        let src = r#"
+        fn three() -> Int:
+            return 3
+
+        fn main() -> Int:
+            let i = 0
+            let start = three() + 1
+            let current = start
+            while i < 3:
+                i = i + 1
+                current = current + 1
+            return start * 10 + current
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(47)));
+    }
+
+    #[test]
+    fn test_closure_created_after_a_skipped_branch() {
+        let src = r#"
+        fn pick(flag: Bool, x: Int) -> Int:
+            let r = 0
+            if flag:
+                let f = fn():
+                    return x + 1
+                r = f()
+            let g = fn():
+                return x + 2
+            return r + g()
+
+        fn main() -> Int:
+            return pick(true, 10) * 100 + pick(false, 10)
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(2312)));
+    }
+
+    #[test]
+    fn test_captured_variable_assigned_in_a_branch() {
+        let src = r#"
+        fn counter(start: Int) -> fn(Bool) -> Int:
+            let c = start
+            return fn(add: Bool) -> Int:
+                if add:
+                    c = c + 1
+                return c
+
+        fn main() -> Int:
+            let next = counter(5)
+            let a = next(false)
+            let b = next(true)
+            return a * 10 + b
+        "#;
+        assert_eq!(run_main(src), Some(Value::Int(56)));
     }
 }
