@@ -107,6 +107,14 @@ impl Builtins {
             doc: "Returns length of string, array, or buffer",
         });
 
+        self.register(BuiltinFn {
+            name: "share",
+            param_types: vec![Type::Array(Box::new(Type::Int))],
+            is_variadic: false,
+            ret_type: Type::Shared(Box::new(Type::Int)),
+            doc: "Copies an array of Int or Float into a shared array, which every process it is sent to can read and change",
+        });
+
         // ── IonVM TCP Networking Internals ───────────────────────────────────
         self.register(BuiltinFn {
             name: "tcp_listen",

@@ -28,7 +28,7 @@ FLAGS:
     --closures          Output closure environment layout and upvalue captures
     --bytecode          Output generated IonVM bytecode instructions (including LLVM JIT IR)
     --run               Compile and execute the program in IonVM
-    --native            Like --run, with native code for functions that only use numbers and bools
+    --native            Like --run, with native code for every function that supports it
     --all               Run and display all compilation passes in sequence
     -h, --help          Print this help message
 

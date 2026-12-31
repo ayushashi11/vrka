@@ -1,0 +1,26 @@
+fn content_length(request: String) -> Int:
+    let at = str_index_of(request, "Content-Length: ")
+    if at < 0:
+        return 0
+    let start = at + 16
+    let rest = str_slice(request, start, len(request))
+    let end = str_index_of(rest, "\r\n")
+    return match str_to_int(str_slice(rest, 0, end)):
+        :ok(n) => n
+        _ => 0
+
+fn handle(conn: Int):
+    let request = tcp_recv(conn, 4096)
+    let length = content_length(request)
+    let start = str_index_of(request, "\r\n\r\n") + 4
+    let body = "I WILL SHOUT " + str_slice(request, start, start + length) + " BACK!"
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + to_string(len(body))
+    tcp_send(conn, head + "\r\nConnection: close\r\n\r\n" + body)
+    tcp_close(conn)
+
+fn main():
+    println("Starting HTTP Shout Server on port 8088...")
+    let listener = tcp_listen(8088)
+    loop:
+        let conn = tcp_accept(listener)
+        spawn handle(conn)

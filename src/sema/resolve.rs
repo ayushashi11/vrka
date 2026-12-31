@@ -1003,7 +1003,7 @@ fn method_signatures_match(required: &FnSig, actual: &FnDef) -> bool {
 
 fn builtin_property_type(type_name: &str, property_name: &str) -> Option<&'static str> {
     match (type_name, property_name) {
-        ("String" | "Array" | "IntArray" | "FloatArray", "length") => Some("Int"),
+        ("String" | "Array" | "shared" | "IntArray" | "FloatArray", "length") => Some("Int"),
         ("Float", "is_nan" | "is_infinite") => Some("Bool"),
         _ => None,
     }
