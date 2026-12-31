@@ -1,0 +1,11 @@
+fn handle(conn: Int):
+    let request = tcp_recv(conn, 1024)
+    tcp_send(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\nHello, World!")
+    tcp_close(conn)
+
+fn main():
+    println("Starting Concurrent HTTP Server on port 8080...")
+    let listener = tcp_listen(8080)
+    loop:
+        let conn = tcp_accept(listener)
+        spawn handle(conn)

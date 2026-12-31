@@ -1,0 +1,13 @@
+fn handle(conn: Int):
+    let data = tcp_recv(conn, 1024)
+    while len(data) > 0:
+        tcp_send(conn, data)
+        data = tcp_recv(conn, 1024)
+    tcp_close(conn)
+
+fn main():
+    println("Starting Concurrent TCP Echo Server on port 9090...")
+    let listener = tcp_listen(9090)
+    loop:
+        let conn = tcp_accept(listener)
+        spawn handle(conn)
