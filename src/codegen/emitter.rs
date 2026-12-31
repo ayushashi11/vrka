@@ -290,6 +290,8 @@ impl CodeEmitter {
             ("Array" | "List", Some(_)) => Ty::Array,
             ("shared", Some(Ty::Int)) => Ty::SharedInts,
             ("shared", Some(Ty::Float)) => Ty::SharedFloats,
+            ("shared", Some(Ty::Bool)) => Ty::SharedBools,
+            (crate::types::ty::SHARED_STRUCT, Some(Ty::Named(id))) => Ty::SharedStruct(id),
             _ => self.type_ids.get(name).map_or(Ty::Any, |id| Ty::Named(*id)),
         }
     }
@@ -307,6 +309,7 @@ impl CodeEmitter {
             Type::Array(item) if **item == Type::Float => Some(Ty::FloatArray),
             Type::Shared(item) if **item == Type::Int => Some(Ty::SharedInts),
             Type::Shared(item) if **item == Type::Float => Some(Ty::SharedFloats),
+            Type::Shared(item) if **item == Type::Bool => Some(Ty::SharedBools),
             _ => None,
         }
     }
@@ -1432,6 +1435,9 @@ impl CodeEmitter {
                             Some(Type::Array(item)) if **item == Type::Float => Ty::Float,
                             Some(Type::IntArray) => Ty::Int,
                             Some(Type::Array(item)) if **item == Type::Int => Ty::Int,
+                            Some(Type::Array(item)) if **item == Type::Bool => Ty::Bool,
+                            // A struct: the VM takes its layout from the value.
+                            Some(Type::Record { .. }) => Ty::Any,
                             // Type inference has made sure that it is one of these.
                             _ => unreachable!("share of an array without a type"),
                         };

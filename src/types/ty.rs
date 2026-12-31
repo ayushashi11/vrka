@@ -19,6 +19,9 @@ impl fmt::Display for RowVarId {
     }
 }
 
+/// The annotation name of `shared Point`. It has a space, so no program can use it as a name.
+pub const SHARED_STRUCT: &str = "shared struct";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
     // ── Primitives ──────────────────────────────────────────────────────────
@@ -42,7 +45,9 @@ pub enum Type {
 
     // ── Polymorphic & Compound Types ────────────────────────────────────────
     Array(Box<Type>), // Dynamic / boxed element array
-    Shared(Box<Type>), // Array of Int or Float that processes share
+    Shared(Box<Type>), // Array of Int, Float or Bool that processes share
+    /// A struct of Int, Float and Bool fields that processes share. Holds the struct's record type.
+    SharedStruct(Box<Type>),
     Tuple(Vec<Type>),
 
     // ── Row Polymorphic Record for Duck Typing ──────────────────────────────
@@ -109,6 +114,7 @@ impl fmt::Display for Type {
             }
             Type::Array(inner) => write!(f, "Array[{}]", inner),
             Type::Shared(inner) => write!(f, "shared [{}]", inner),
+            Type::SharedStruct(inner) => write!(f, "shared {}", inner),
             Type::Tuple(items) => {
                 write!(f, "(")?;
                 for (i, t) in items.iter().enumerate() {
