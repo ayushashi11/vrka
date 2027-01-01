@@ -30,6 +30,7 @@ FLAGS:
     --run               Compile and execute the program in IonVM
     --native            Like --run, with native code for every function that supports it
     --all               Run and display all compilation passes in sequence
+    --quiet             With --run, print no banner or return value (stdout carries only program output)
     -h, --help          Print this help message
 
 OPTIONS:
@@ -52,6 +53,7 @@ fn main() -> anyhow::Result<()> {
     let mut run_vm = false;
     let mut native = false;
     let mut show_all = false;
+    let mut quiet = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -69,6 +71,7 @@ fn main() -> anyhow::Result<()> {
                 native = true;
             }
             "--all" => show_all = true,
+            "--quiet" => quiet = true,
             "-o" | "--output" => {
                 i += 1;
                 if i < args.len() {
@@ -256,11 +259,14 @@ fn main() -> anyhow::Result<()> {
     }
 
     if run_vm || show_all {
-        println!("=== [Execution: IonVM] ===");
+        if !quiet {
+            println!("=== [Execution: IonVM] ===");
+        }
         lang::syntax::service::ensure_syntax_library_registered();
         let vm = if native { IonVM::new_native(bytecode) } else { IonVM::new(bytecode) };
         match vm {
             Ok(mut vm) => match vm.run() {
+                Ok(()) if quiet => {}
                 Ok(()) => {
                     if let Some(ret) = vm.entrypoint_return() {
                         println!("Return value: {:?}", ret);
