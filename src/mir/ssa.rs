@@ -88,6 +88,14 @@ pub enum SsaOp {
         message: ValueId,
     },
     Receive,
+    // A selective receive: see `Expr::Match::selective`, and IonVM's `recv_*` instructions.
+    RecvStart,
+    RecvHas,
+    RecvPeek,
+    RecvNext,
+    RecvTake,
+    /// Wait for a new message; true if the `after` time (milliseconds, or none) is up.
+    RecvWait(Option<ValueId>),
     This,
     GlobalRef(String),
     QualifiedGlobal(Vec<String>),
@@ -141,6 +149,8 @@ pub enum SsaTerminator {
         target: ValueId,
         arms: Vec<SsaMatchArm>,
         default_bb: BlockId,
+        /// Each arm looks at a message of its own type: the arms of `receive:` need not agree.
+        selective: bool,
         span: Span,
     },
     Unreachable(Span),

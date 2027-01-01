@@ -955,6 +955,8 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Match {
                     target: Box::new(target),
                     arms,
+                    selective: false,
+                    after: None,
                     span: kw.span.merge(rbrace.span),
                 })
             }
@@ -995,9 +997,68 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Receive => {
                 let kw = self.advance();
-                self.expect(&TokenKind::LParen)?;
-                let rparen = self.expect(&TokenKind::RParen)?;
-                Ok(Expr::Receive(kw.span.merge(rparen.span)))
+                // `receive()` and `receive`: the oldest message.
+                if self.check(&TokenKind::LParen) {
+                    self.advance();
+                    let rparen = self.expect(&TokenKind::RParen)?;
+                    return Ok(Expr::Receive(kw.span.merge(rparen.span)));
+                }
+                if !self.check(&TokenKind::Colon) {
+                    return Ok(Expr::Receive(kw.span));
+                }
+                // `receive:` with arms: the oldest message that fits one.
+                self.advance();
+                self.skip_terminators();
+                self.expect(&TokenKind::LBrace)?;
+                self.lexer.push_mode(LexMode::ExprMl);
+                let mut arms = Vec::new();
+                let mut after = None;
+                while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                    self.skip_terminators();
+                    if self.check(&TokenKind::RBrace) {
+                        break;
+                    }
+                    let is_after = matches!(&self.current.kind, TokenKind::Ident(name) if name == "after")
+                        && !self.peek_check(&TokenKind::FatArrow);
+                    if is_after {
+                        let after_kw = self.advance();
+                        let ms = self.parse_expr()?;
+                        self.expect(&TokenKind::FatArrow)?;
+                        let body = self.parse_expr()?;
+                        if after.is_some() {
+                            return Err(ParseError {
+                                message: "A 'receive' has at most one 'after' arm".to_string(),
+                                span: after_kw.span,
+                            });
+                        }
+                        after = Some(Box::new((ms, body)));
+                    } else {
+                        if after.is_some() {
+                            return Err(ParseError {
+                                message: "The 'after' arm comes last in a 'receive'".to_string(),
+                                span: self.current.span,
+                            });
+                        }
+                        let pat = self.parse_pattern()?;
+                        self.expect(&TokenKind::FatArrow)?;
+                        let body = self.parse_expr()?;
+                        let span = pat.span().merge(body.span());
+                        arms.push(MatchArm { pattern: pat, body, span });
+                    }
+                    if self.check(&TokenKind::Comma) || self.check(&TokenKind::Semicolon) {
+                        self.advance();
+                    }
+                    self.skip_terminators();
+                }
+                let rbrace = self.expect(&TokenKind::RBrace)?;
+                self.lexer.pop_mode();
+                Ok(Expr::Match {
+                    target: Box::new(Expr::Receive(kw.span)),
+                    arms,
+                    selective: true,
+                    after,
+                    span: kw.span.merge(rbrace.span),
+                })
             }
             TokenKind::Fn => {
                 let kw = self.advance();

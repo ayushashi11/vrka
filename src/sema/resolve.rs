@@ -800,13 +800,17 @@ impl Resolver {
                 }
                 Ok(())
             }
-            Expr::Match { target, arms, .. } => {
+            Expr::Match { target, arms, after, .. } => {
                 self.resolve_expr(target)?;
                 for arm in arms {
                     self.scopes.current_fn_mut().enter_block();
                     self.resolve_pattern_bindings(&arm.pattern)?;
                     self.resolve_expr(&arm.body)?;
                     self.scopes.current_fn_mut().exit_block();
+                }
+                if let Some(after) = after {
+                    self.resolve_expr(&after.0)?;
+                    self.resolve_expr(&after.1)?;
                 }
                 Ok(())
             }

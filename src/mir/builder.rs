@@ -261,6 +261,120 @@ impl<'a> SsaBuilder<'a> {
         loop_ctx.break_bbs
     }
 
+    /// `receive:` with arms, as a loop over the mailbox (IonVM's `recv_*` instructions):
+    ///
+    /// ```text
+    ///       recv_start
+    /// loop: if not recv_has: goto wait
+    ///       m = recv_peek
+    ///       match m: arm => recv_take; body; goto exit    (no arm fits: goto skip)
+    /// skip: recv_next; goto loop
+    /// wait: if recv_wait(after): after body; goto exit
+    ///       goto loop
+    /// ```
+    /// Nothing on the way round the loop assigns a variable, so the loop needs no phis.
+    fn lower_selective_receive(&mut self, arms: &[MatchArm], after: Option<&(Expr, Expr)>, span: Span) -> ValueId {
+        // The `after` time is worked out once, before the first look.
+        let after_ms = after.map(|(ms, _)| self.lower_expr(ms));
+        self.emit_void_inst(SsaOp::RecvStart, span);
+        let pre_bb = self.current_bb;
+        let defs = self.var_defs[&pre_bb].clone();
+        let loop_bb = self.new_block("recv_loop");
+        let peek_bb = self.new_block("recv_peek");
+        let skip_bb = self.new_block("recv_skip");
+        let wait_bb = self.new_block("recv_wait");
+        let exit_bb = self.new_block("recv_exit");
+        for bb in [loop_bb, peek_bb, skip_bb, wait_bb] {
+            self.var_defs.insert(bb, defs.clone());
+        }
+        self.goto(pre_bb, loop_bb, span);
+
+        self.current_bb = loop_bb;
+        let has = self.emit_inst(SsaOp::RecvHas, None, span);
+        self.current_func.block_mut(loop_bb).terminator =
+            SsaTerminator::Branch { cond: has, then_bb: peek_bb, else_bb: wait_bb, span };
+        self.current_func.block_mut(peek_bb).predecessors.push(loop_bb);
+        self.current_func.block_mut(wait_bb).predecessors.push(loop_bb);
+
+        self.current_bb = peek_bb;
+        let message = self.emit_inst(SsaOp::RecvPeek, Some("message".to_string()), span);
+        let mut ssa_arms = Vec::new();
+        let mut results = Vec::new();
+        let outer_envs = self.env_cache.clone();
+        for arm in arms {
+            let arm_bb = self.new_block("recv_arm");
+            self.current_func.block_mut(arm_bb).predecessors.push(peek_bb);
+            self.var_defs.insert(arm_bb, defs.clone());
+            self.current_bb = arm_bb;
+            self.scopes.push(HashMap::new());
+            let mut bindings = Vec::new();
+            self.collect_pattern_bindings_into_ssa(&arm.pattern, &mut bindings);
+            ssa_arms.push(SsaMatchArm { pattern: arm.pattern.clone(), target_bb: arm_bb, bindings });
+            self.emit_void_inst(SsaOp::RecvTake, span);
+            let result = self.lower_expr(&arm.body);
+            self.scopes.pop();
+            self.env_cache = outer_envs.clone();
+            let end_bb = self.current_bb;
+            if !self.current_func.block(end_bb).is_terminated() {
+                self.goto(end_bb, exit_bb, span);
+                results.push((end_bb, result));
+            }
+        }
+        self.current_func.block_mut(skip_bb).predecessors.push(peek_bb);
+        self.current_func.block_mut(peek_bb).terminator =
+            SsaTerminator::Match { target: message, arms: ssa_arms, default_bb: skip_bb, selective: true, span };
+        self.current_bb = skip_bb;
+        self.emit_void_inst(SsaOp::RecvNext, span);
+        self.goto(skip_bb, loop_bb, span);
+
+        self.current_bb = wait_bb;
+        let timed_out = self.emit_inst(SsaOp::RecvWait(after_ms), None, span);
+        let again_bb = self.new_block("recv_again");
+        self.var_defs.insert(again_bb, defs.clone());
+        self.current_func.block_mut(again_bb).predecessors.push(wait_bb);
+        self.current_bb = again_bb;
+        self.goto(again_bb, loop_bb, span);
+        match after {
+            Some((_, body)) => {
+                let after_bb = self.new_block("recv_after");
+                self.var_defs.insert(after_bb, defs.clone());
+                self.current_func.block_mut(after_bb).predecessors.push(wait_bb);
+                self.current_func.block_mut(wait_bb).terminator =
+                    SsaTerminator::Branch { cond: timed_out, then_bb: after_bb, else_bb: again_bb, span };
+                self.current_bb = after_bb;
+                self.scopes.push(HashMap::new());
+                let result = self.lower_expr(body);
+                self.scopes.pop();
+                self.env_cache = outer_envs.clone();
+                let end_bb = self.current_bb;
+                if !self.current_func.block(end_bb).is_terminated() {
+                    self.goto(end_bb, exit_bb, span);
+                    results.push((end_bb, result));
+                }
+            }
+            // Without `after`, the wait never times out.
+            None => self.goto(wait_bb, again_bb, span),
+        }
+        // `goto` pushed a second edge into `again_bb` above; keep one.
+        self.current_func.block_mut(again_bb).predecessors.dedup();
+
+        let exits = self.current_func.block(exit_bb).predecessors.clone();
+        if exits.is_empty() {
+            // Every arm returned: nothing comes after the receive.
+            self.current_func.block_mut(exit_bb).terminator = SsaTerminator::Unreachable(span);
+        }
+        self.join_vars(pre_bb, &exits, exit_bb, span);
+        self.current_bb = exit_bb;
+        if results.is_empty() {
+            let val = self.current_func.new_value(None, span);
+            self.current_func.const_values.insert(val, LitVal::Unit);
+            return val;
+        }
+        let dst = self.current_func.new_value(Some("received".to_string()), span);
+        self.current_func.block_mut(exit_bb).phis.push(Phi { dst, incoming: results, span });
+        dst
+    }
+
     fn new_block(&mut self, label: impl Into<String>) -> BlockId {
         let id = self.current_func.new_block(label);
         self.var_defs.insert(id, BTreeMap::new());
@@ -806,6 +920,7 @@ impl<'a> SsaBuilder<'a> {
                     val
                 }
             }
+            Expr::Match { arms, selective: true, after, .. } => self.lower_selective_receive(arms, after.as_deref(), span),
             Expr::Match { target, arms, .. } => {
                 let target_val = self.lower_expr(target);
                 let pre_match_bb = self.current_bb;
@@ -863,6 +978,7 @@ impl<'a> SsaBuilder<'a> {
                     target: target_val,
                     arms: ssa_arms,
                     default_bb,
+                    selective: false,
                     span,
                 };
 
@@ -1143,10 +1259,14 @@ impl<'a> SsaBuilder<'a> {
                     set.extend(self.collect_assigned_vars_in_block(eb));
                 }
             }
-            Expr::Match { target, arms, .. } => {
+            Expr::Match { target, arms, after, .. } => {
                 self.collect_assigned_vars_in_expr(target, set);
                 for arm in arms {
                     self.collect_assigned_vars_in_expr(&arm.body, set);
+                }
+                if let Some(after) = after {
+                    self.collect_assigned_vars_in_expr(&after.0, set);
+                    self.collect_assigned_vars_in_expr(&after.1, set);
                 }
             }
             Expr::Send {

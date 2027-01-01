@@ -250,6 +250,11 @@ pub enum Expr {
     Match {
         target: Box<Expr>,
         arms: Vec<MatchArm>,
+        /// `receive:` with arms: take the oldest message that fits an arm, and leave the others
+        /// in the mailbox. The target is then `Expr::Receive`.
+        selective: bool,
+        /// `after ms => body`, only in `receive:`.
+        after: Option<Box<(Expr, Expr)>>,
         span: Span,
     },
     Spawn {
