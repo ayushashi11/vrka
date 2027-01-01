@@ -91,7 +91,7 @@ impl Resolver {
             self.implicit_prelude,
             &self.scopes.namespaces,
         )?;
-        let mut modules = graph.renamed_modules();
+        let mut modules = graph.renamed_modules()?;
         let entry_idx = graph.entry;
         let entry_module = modules[entry_idx].clone();
         self.imported_modules = modules
@@ -116,6 +116,28 @@ impl Resolver {
             self.enter_module(idx, &current);
             let file = current.path.display().to_string();
             let in_file = |e: SemaError| if idx == entry_idx { e } else { e.in_file(file.clone()) };
+            // A top-level `const` is a global only when its value is a literal. In an entry
+            // module without `main` the statements are `main`'s body, so anything goes there.
+            let body_is_main = idx == entry_idx
+                && !current
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, Item::Decl(Decl::Fn(f)) if f.name == "main"));
+            if !body_is_main {
+                for item in &current.items {
+                    if let Item::Stmt(Stmt::Const { name, init, span, .. }) = item {
+                        if !matches!(init, Expr::Literal(..)) {
+                            return Err(in_file(SemaError::custom(
+                                format!(
+                                    "The value of top-level const '{name}' must be a literal; \
+                                     build records and arrays inside a function"
+                                ),
+                                *span,
+                            )));
+                        }
+                    }
+                }
+            }
             for item in &current.items {
                 match item {
                     Item::Decl(Decl::Fn(f)) => {
@@ -299,7 +321,7 @@ impl Resolver {
         }
     }
 
-    /// `m.f`, `m.Type`, `Color.Red`, `m.Color.Red`: names that go through a namespace or an enum.
+    /// `m.f`, `m.Type` and the variant forms `Color:Red`, `m.Color:Red`, `m.:Red`.
     /// `Ok(None)` means the path is not one of these (it may be a std namespace or a field).
     fn resolve_qualified(
         &self,
@@ -310,6 +332,18 @@ impl Resolver {
             return Ok(None);
         };
         let scope = &graph.scopes[self.current_module];
+        // `geo.Color:Red`, `Color:Red`, `geo.:Red`
+        if let Some(variant) = parts.last().and_then(|p| p.strip_prefix(':')) {
+            let path: Vec<&str> = parts[..parts.len() - 1].iter().map(String::as_str).collect();
+            return match graph.qualified_variant(self.current_module, &path, variant) {
+                Ok(def) => Ok(Some(ResolvedVar::EnumVariant {
+                    enum_name: Some(def.canonical.clone()),
+                    variant_name: variant.to_string(),
+                    span,
+                })),
+                Err(e) => Err(SemaError::custom(e.message(variant), span)),
+            };
+        }
         let mut rest = &parts[1..];
         let def = if let Some(&module) = scope.namespaces.get(&parts[0]) {
             let Some(def) = graph.def_of_own(module, &rest[0]) else {
@@ -327,18 +361,13 @@ impl Resolver {
         };
         match (def.kind, rest) {
             (DefKind::Enum, [variant]) => {
-                if def.variants.iter().any(|v| v == variant) {
-                    Ok(Some(ResolvedVar::EnumVariant {
-                        enum_name: Some(def.canonical.clone()),
-                        variant_name: variant.clone(),
-                        span,
-                    }))
-                } else {
-                    Err(SemaError::undefined(
-                        format!("{}.{}", def.name, variant),
-                        span,
-                    ))
-                }
+                Err(SemaError::custom(
+                    format!(
+                        "A variant is written with a colon: {}:{}",
+                        def.name, variant
+                    ),
+                    span,
+                ))
             }
             (_, []) if parts.len() > 1 && scope.namespaces.contains_key(&parts[0]) => {
                 Ok(Some(ResolvedVar::Global {
@@ -781,10 +810,13 @@ impl Resolver {
                 // Check if base is a dotted path (e.g. std.io.println, m.f or Color.Red)
                 if let Some(parts) = self.collect_dotted_path(base, field) {
                     // A local variable hides a module or type of the same name.
-                    let first_is_variable = matches!(
-                        self.scopes.resolve(&parts[0], *span),
-                        Ok(ResolvedVar::Local { .. } | ResolvedVar::Upvalue { .. })
-                    );
+                    // (`Color:Red` always means the enum, whatever values are named `Color`.)
+                    let is_variant_form = parts.last().is_some_and(|p| p.starts_with(':'));
+                    let first_is_variable = !is_variant_form
+                        && matches!(
+                            self.scopes.resolve(&parts[0], *span),
+                            Ok(ResolvedVar::Local { .. } | ResolvedVar::Upvalue { .. })
+                        );
                     if !first_is_variable {
                         if let Some(resolved) = self.resolve_qualified(&parts, *span)? {
                             self.var_resolutions.insert(*span, resolved);

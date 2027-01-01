@@ -195,7 +195,7 @@ importing file, then in `MESH_PATH`, then in the current directory. `import std.
 names a namespace of the compiler.
 
 * `import m` binds the namespace `m` (for `import foo.bar`, `bar`; `import m as n`
-  binds `n`): `m.f()`, `m.Type`, `m.Color.Red`.
+  binds `n`): `m.f()`, `m.Type`, `m.Color:Red`.
 * `import (sqrt:, Vec2: Vec) from "util/math"` destructures like a record pattern: `sqrt:` binds
   `sqrt`, `Vec2: Vec` binds `Vec` to maths' `Vec2`. A key may name a function, struct, enum,
   protocol or constant, and binds the value and type meaning of the name together. Only names
@@ -205,8 +205,43 @@ names a namespace of the compiler.
 * A name defined twice in a module, or imported twice (or imported and defined), is an
   error. The prelude is imported into every module with the lowest priority, so a module
   can define its own `Result` or `to_string`.
-* Enum variants are reached as `Color.Red`. A bare `:Red` means the enum that has that
-  variant in the module's scope; where more than one does, prefer `Color.Red`.
+* Enum variants. A bare `:Red` means the enum that has that variant in the module's scope;
+  where more than one does, it picks by a fixed order (own enums, imported names, prelude,
+  namespaces), so write the enum out when that matters:
+  * `Color:Red` and `geo.Color:Red` name the enum (`Color` must be in scope by name; `geo` is
+    a namespace). With a payload: `geo.Color:Circle(5)`. They work in expressions and in
+    match patterns (`geo.Color:Circle(r) => ...`).
+  * `geo.:Red` names only the namespace: the variant `Red` of whichever enum in `geo` has it.
+    If one enum has it, that is the one. If several do, an expression is an error that lists
+    the candidates (`geo.Color:Red`, `geo.Shade:Red`); in a match arm it is accepted, and the
+    scrutinee decides, as for a bare `:Red`.
+  * The colon touches the enum name (no space), and the enum name starts with a capital
+    letter; otherwise `name: value` would be ambiguous. A pattern `geo.Color:Red` checks that
+    the enum and the variant exist and then matches like `:Red`.
+  * The dot form `Color.Red` is not a variant; it is an error that suggests `Color:Red`.
+* Capitalised names that are not variants. A colon only forms a variant when it touches a
+  capitalised name: `Color:Red`. Everywhere else `Name:` is a key or an annotation, and a
+  space after the colon keeps it so:
+  * `c.Red` is a field read; `(Red: 1)`, `(Red:)` (shorthand) and the patterns
+    `(Red: r)`, `(Red:)` are records with a capitalised key; `(Red: Color:Green)` is a key
+    with a variant as value; `x: Color` and `Red: Int` are annotations. Constructors take
+    positional arguments (`Color(1, 2)`), not `Color(Red: 1)`; `Color(Red: r)` works as a
+    pattern.
+  * `(Red:Blue)`, with no space, is read as the variant `Blue` of `Red`, so it fails with
+    "'Red' is not an enum"; the message says to put a space after the colon.
+  * `.` always reads a field when the left side is a value. A local, parameter or upvalue
+    named `Color` shadows an enum or namespace `Color` for `.` (`Color.Red` is then a field
+    read), never for `:` (`Color:Red` is always the enum). `Color.Red` with no such value and
+    `Color` an enum is the error above.
+  * `geo.Color.Red`: a local value `geo` shadows the namespace, so it is a field read.
+    Otherwise `geo.Color` is the struct or enum of module `geo`, and `.Red` on a type is an
+    error; write `geo.Color:Red` for a variant. Modules have no objects: a top-level `const`
+    must be a literal (it is an error otherwise when the module has `main`), so there is no
+    `geo.Color.Red` field of a module-level object.
+  * A struct and an enum with the same name in one module is a duplicate-declaration error.
+    A value and an enum may share a name only across scopes (a local hiding a top-level
+    enum); two top-level declarations of one name are still an error.
+  * Field assignment `o.Red = 2` and `o.Red += 1` work (as does `a[i] += 1`).
 
 For an implementation of a protocol, the first type is the protocol and the
 type after `for` is the implementing type. For example:

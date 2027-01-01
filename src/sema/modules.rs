@@ -27,6 +27,42 @@ impl DefKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum VariantPathError {
+    NotInScope(String),
+    NotEnum(String),
+    NoVariant(String),
+    NoEnumHas(String),
+    Ambiguous(Vec<String>),
+}
+
+/// `(Red:Blue)` reads as the variant `Red:Blue`; a record key needs a space.
+const RECORD_HINT: &str = " (for a record key, put a space after the colon: `(Red: value)`)";
+
+impl VariantPathError {
+    pub fn message(&self, variant: &str) -> String {
+        match self {
+            VariantPathError::NotInScope(name) => {
+                format!("'{}' is not an enum or a module in scope{}", name, RECORD_HINT)
+            }
+            VariantPathError::NotEnum(name) => {
+                format!("'{}' is not an enum{}", name, RECORD_HINT)
+            }
+            VariantPathError::NoVariant(name) => {
+                format!("Enum '{}' has no variant '{}'", name, variant)
+            }
+            VariantPathError::NoEnumHas(ns) => {
+                format!("No enum in '{}' has the variant '{}'", ns, variant)
+            }
+            VariantPathError::Ambiguous(candidates) => format!(
+                "Variant '{}' is ambiguous: {}; write one of these",
+                variant,
+                candidates.join(", ")
+            ),
+        }
+    }
+}
+
 /// A top-level definition of some module.
 #[derive(Debug, Clone)]
 pub struct Def {
@@ -489,21 +525,79 @@ impl ModuleGraph {
         via_namespace.into_iter().next()
     }
 
+    /// `geo.Color:Red` (`path` = ["geo", "Color"]), `Color:Red` (["Color"]) and `geo.:Red`
+    /// (["geo"]: the enum is not named) as seen from `module`.
+    pub fn qualified_variant(
+        &self,
+        module: usize,
+        path: &[&str],
+        variant: &str,
+    ) -> Result<&Def, VariantPathError> {
+        let scope = &self.scopes[module];
+        let has = |def: &Def| def.kind == DefKind::Enum && def.variants.iter().any(|v| v == variant);
+        let check = |def: &Def| -> Result<&Def, VariantPathError> {
+            if def.kind != DefKind::Enum {
+                Err(VariantPathError::NotEnum(def.name.clone()))
+            } else if has(def) {
+                Ok(&self.defs[self.nodes[def.module].own[&def.name]])
+            } else {
+                Err(VariantPathError::NoVariant(def.name.clone()))
+            }
+        };
+        if let Some(&target) = scope.namespaces.get(path[0]) {
+            match path.len() {
+                1 => {
+                    let found: Vec<&Def> = self
+                        .own_defs_in_order(target)
+                        .into_iter()
+                        .filter(|d| has(d))
+                        .collect();
+                    match found.as_slice() {
+                        [] => Err(VariantPathError::NoEnumHas(path[0].to_string())),
+                        [only] => Ok(*only),
+                        many => Err(VariantPathError::Ambiguous(
+                            many.iter()
+                                .map(|d| format!("{}.{}:{}", path[0], d.name, variant))
+                                .collect(),
+                        )),
+                    }
+                }
+                2 => match self.def_of_own(target, path[1]) {
+                    Some(def) => check(def),
+                    None => Err(VariantPathError::NotInScope(format!("{}.{}", path[0], path[1]))),
+                },
+                _ => Err(VariantPathError::NotInScope(path.join("."))),
+            }
+        } else if path.len() == 1 {
+            match scope.names.get(path[0]) {
+                Some(&def) => check(&self.defs[def]),
+                None => Err(VariantPathError::NotInScope(path[0].to_string())),
+            }
+        } else {
+            Err(VariantPathError::NotInScope(path.join(".")))
+        }
+    }
+
     // ── Canonical names in the CST ──────────────────────────────────────────
 
     /// A copy of every module in which the names of types (definitions, annotations, struct
     /// patterns) are their canonical names.
-    pub fn renamed_modules(&self) -> Vec<Module> {
+    pub fn renamed_modules(&self) -> Result<Vec<Module>, SemaError> {
         (0..self.nodes.len())
             .map(|idx| {
                 let mut module = self.nodes[idx].module.clone();
-                Renamer {
+                let mut renamer = Renamer {
                     graph: self,
                     module: idx,
                     generics: Vec::new(),
+                    errors: Vec::new(),
+                };
+                renamer.module(&mut module);
+                match renamer.errors.into_iter().next() {
+                    None => Ok(module),
+                    Some(e) if idx == self.entry => Err(e),
+                    Some(e) => Err(e.in_file(self.nodes[idx].module.path.display().to_string())),
                 }
-                .module(&mut module);
-                module
             })
             .collect()
     }
@@ -513,6 +607,7 @@ struct Renamer<'g> {
     graph: &'g ModuleGraph,
     module: usize,
     generics: Vec<String>,
+    errors: Vec<SemaError>,
 }
 
 impl Renamer<'_> {
@@ -801,9 +896,22 @@ impl Renamer<'_> {
                     }
                 }
             }
-            PatternNode::EnumVariant { name, args, .. } => {
-                // `Point(x, y)` destructures a struct; `:ok(x)` names a variant.
-                if !name.starts_with(':') {
+            PatternNode::EnumVariant { name, args, span } => {
+                // `geo.Color:Red`, `Color:Red`, `geo.:Red`: a variant through its enum or
+                // namespace. It matches like `:Red`; where the enum is not given and several
+                // enums have the variant, the scrutinee decides.
+                if let Some((path, variant)) = name.split_once(':').filter(|(p, _)| !p.is_empty()) {
+                    let segments: Vec<&str> =
+                        path.split('.').filter(|s| !s.is_empty()).collect();
+                    let variant = variant.to_string();
+                    match self.graph.qualified_variant(self.module, &segments, &variant) {
+                        Ok(_) | Err(VariantPathError::Ambiguous(_)) => {}
+                        Err(e) => self
+                            .errors
+                            .push(SemaError::custom(e.message(&variant), *span)),
+                    }
+                    *name = format!(":{}", variant);
+                } else if !name.starts_with(':') {
                     if let Some(&def) = self.graph.scopes[self.module].names.get(name.as_str()) {
                         let def = &self.graph.defs[def];
                         if def.kind == DefKind::Struct {

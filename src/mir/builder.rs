@@ -488,6 +488,52 @@ impl<'a> SsaBuilder<'a> {
                         );
                         self.assign_var(name, *target_span, new_val, *span);
                     }
+                    Expr::FieldAccess { base, field, .. } => {
+                        let base_val = self.lower_expr(base);
+                        let old_val = self.emit_inst(
+                            SsaOp::FieldAccess {
+                                base: base_val,
+                                field: field.clone(),
+                            },
+                            Some(field.clone()),
+                            *span,
+                        );
+                        let new_val = self.emit_inst(
+                            SsaOp::Binary(*op, old_val, rhs_val),
+                            Some(field.clone()),
+                            *span,
+                        );
+                        self.emit_void_inst(
+                            SsaOp::StoreField {
+                                base: base_val,
+                                field: field.clone(),
+                                val: new_val,
+                            },
+                            *span,
+                        );
+                    }
+                    Expr::Index { base, index, .. } => {
+                        let base_val = self.lower_expr(base);
+                        let idx_val = self.lower_expr(index);
+                        let old_val = self.emit_inst(
+                            SsaOp::Index {
+                                base: base_val,
+                                index: idx_val,
+                            },
+                            None,
+                            *span,
+                        );
+                        let new_val =
+                            self.emit_inst(SsaOp::Binary(*op, old_val, rhs_val), None, *span);
+                        self.emit_void_inst(
+                            SsaOp::StoreIndex {
+                                base: base_val,
+                                index: idx_val,
+                                val: new_val,
+                            },
+                            *span,
+                        );
+                    }
                     _ => {}
                 }
             }

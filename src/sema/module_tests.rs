@@ -25,11 +25,20 @@ fn project(files: &[(&str, &str)]) -> (PathBuf, Result<vmm::bytecode::instructio
 }
 
 fn run_project(files: &[(&str, &str)]) -> Value {
+    use vmm::vm::IonVM;
     let (dir, result) = project(files);
     let bytecode = result.unwrap_or_else(|e| panic!("does not compile: {}", e));
-    let mut vm = vmm::vm::IonVM::new(bytecode).expect("vm init");
-    vm.run().expect("vm run");
-    let value = vm.entrypoint_return().expect("main returns a value");
+    let run = |engine: fn(vmm::bytecode::instruction::Bytecode) -> Result<IonVM, _>| {
+        let mut vm = match engine(bytecode.clone()) {
+            Ok(vm) => vm,
+            Err(_) => panic!("vm init"),
+        };
+        vm.run().expect("vm run");
+        vm.entrypoint_return().expect("main returns a value")
+    };
+    // The interpreter and native code must agree.
+    let value = run(IonVM::new);
+    assert_eq!(run(IonVM::new_native), value, "native code differs from the interpreter");
     let _ = std::fs::remove_dir_all(&dir);
     value
 }
@@ -104,7 +113,7 @@ fn shared_variant_names_dispatch_to_their_enum() {
         ("b.mesh", SHADE),
         (
             "main.mesh",
-            "import \"a\"\nimport \"b\"\nfn main() -> Int:\n    let c = a.Color.Red\n    let s = b.Shade.Red\n    return c.who() * 10 + s.who()\n",
+            "import \"a\"\nimport \"b\"\nfn main() -> Int:\n    let c = a.Color:Red\n    let s = b.Shade:Red\n    return c.who() * 10 + s.who()\n",
         ),
     ]);
     assert_eq!(value, Value::Int(12));
@@ -117,7 +126,7 @@ fn shared_variant_names_match_in_arms() {
         ("b.mesh", SHADE),
         (
             "main.mesh",
-            "import (Color:) from \"a\"\nimport (Shade:) from \"b\"\nfn color(c: Color) -> Int:\n    return match c:\n        :Red => 5\n        :Green => 6\nfn shade(s: Shade) -> Int:\n    return match s:\n        :Red => 7\n        :Blue => 8\nfn main() -> Int:\n    return color(Color.Green) * 100 + shade(Shade.Red)\n",
+            "import (Color:) from \"a\"\nimport (Shade:) from \"b\"\nfn color(c: Color) -> Int:\n    return match c:\n        :Red => 5\n        :Green => 6\nfn shade(s: Shade) -> Int:\n    return match s:\n        :Red => 7\n        :Blue => 8\nfn main() -> Int:\n    return color(Color:Green) * 100 + shade(Shade:Red)\n",
         ),
     ]);
     assert_eq!(value, Value::Int(607));
@@ -129,7 +138,7 @@ fn user_enum_result_does_not_break_the_prelude() {
         ("mod_result.mesh", "enum Result:\n    Good\n    Bad\n"),
         (
             "main.mesh",
-            "import (Result:) from \"mod_result\"\nfn main() -> Int:\n    let r = :ok(5)\n    let own = Result.Good\n    return r.unwrap_or(0)\n",
+            "import (Result:) from \"mod_result\"\nfn main() -> Int:\n    let r = :ok(5)\n    let own = Result:Good\n    return r.unwrap_or(0)\n",
         ),
     ]);
     assert_eq!(value, Value::Int(5));
@@ -287,7 +296,7 @@ fn destructuring_import_of_a_struct_enum_and_const() {
         ),
         (
             "main.mesh",
-            "import (Vec2: Vec, Kind:, SIDES:) from \"shapes\"\nfn norm(v: Vec) -> Int:\n    return v.x + v.y\nfn main() -> Int:\n    let k = Kind.Square\n    return norm(Vec(1, 2)) * 10 + SIDES + k.sides()\n",
+            "import (Vec2: Vec, Kind:, SIDES:) from \"shapes\"\nfn norm(v: Vec) -> Int:\n    return v.x + v.y\nfn main() -> Int:\n    let k = Kind:Square\n    return norm(Vec(1, 2)) * 10 + SIDES + k.sides()\n",
         ),
     ]);
     assert_eq!(value, Value::Int(34));
@@ -336,4 +345,202 @@ fn from_takes_a_string_or_a_std_namespace() {
         ("main.mesh", "import (sqrt:) from maths\nfn main() -> Int:\n    return 0\n"),
     ]);
     assert!(error.contains("as a string"), "{error}");
+}
+
+const GEO_COLOR: &str = "enum Color:\n    Red\n    Circle(Int)\nimpl Color:\n    fn who() -> Int:\n        return 1\n";
+const GEO_SHADE: &str = "enum Shade:\n    Red\n    Blue\n";
+
+#[test]
+fn qualified_variants_in_expressions_and_patterns() {
+    let value = run_project(&[
+        ("geo.mesh", GEO_COLOR),
+        (
+            "main.mesh",
+            "import \"geo\"\nfn radius(c: geo.Color) -> Int:\n    return match c:\n        geo.Color:Circle(r) => r\n        geo.Color:Red => 1\nfn main() -> Int:\n    let c = geo.Color:Circle(5)\n    let r = geo.Color:Red\n    return radius(c) * 10 + radius(r)\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(51));
+}
+
+#[test]
+fn enum_name_without_namespace_and_bare_atoms_still_work() {
+    let value = run_project(&[
+        ("geo.mesh", GEO_COLOR),
+        (
+            "main.mesh",
+            "import (Color:) from \"geo\"\nfn radius(c: Color) -> Int:\n    return match c:\n        Color:Circle(r) => r\n        :Red => 1\nfn main() -> Int:\n    return radius(Color:Circle(4)) * 10 + radius(:Red)\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(41));
+}
+
+#[test]
+fn two_modules_with_the_same_variant_name() {
+    let value = run_project(&[
+        ("a.mesh", COLOR),
+        ("b.mesh", SHADE),
+        (
+            "main.mesh",
+            "import \"a\"\nimport \"b\"\nfn main() -> Int:\n    let c = a.Color:Red\n    let s = b.Shade:Red\n    return c.who() * 10 + s.who()\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(12));
+}
+
+#[test]
+fn namespace_variant_without_an_enum_name() {
+    // Unique variant in the namespace: `geo.:Circle(5)`.
+    let value = run_project(&[
+        ("geo.mesh", GEO_COLOR),
+        (
+            "main.mesh",
+            "import \"geo\"\nfn main() -> Int:\n    let c = geo.:Circle(5)\n    return match c:\n        geo.:Circle(r) => r\n        geo.:Red => 0\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(5));
+
+    // Ambiguous with no type information: an error that lists the candidates.
+    let error = compile_error(&[
+        ("geo.mesh", &format!("{}{}", GEO_COLOR, GEO_SHADE)),
+        ("main.mesh", "import \"geo\"\nfn main() -> Int:\n    let c = geo.:Red\n    return 0\n"),
+    ]);
+    assert!(error.contains("ambiguous") && error.contains("geo.Color:Red") && error.contains("geo.Shade:Red"), "{error}");
+
+    // Ambiguous inside a match on a typed scrutinee: the scrutinee decides.
+    let value = run_project(&[
+        ("geo.mesh", &format!("{}{}", GEO_COLOR, GEO_SHADE)),
+        (
+            "main.mesh",
+            "import \"geo\"\nfn pick(s: geo.Shade) -> Int:\n    return match s:\n        geo.:Red => 7\n        geo.:Blue => 8\nfn main() -> Int:\n    return pick(geo.Shade:Blue) * 10 + pick(geo.Shade:Red)\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(87));
+}
+
+#[test]
+fn bad_qualified_variants_are_errors() {
+    let geo = ("geo.mesh", GEO_COLOR);
+    let error = compile_error(&[geo, ("main.mesh", "import \"geo\"\nfn main() -> Int:\n    let c = geo.Color:Nope\n    return 0\n")]);
+    assert!(error.contains("no variant 'Nope'"), "{error}");
+    let error = compile_error(&[geo, ("main.mesh", "fn main() -> Int:\n    let c = Color:Red\n    return 0\n")]);
+    assert!(error.contains("'Color' is not an enum or a module in scope"), "{error}");
+    let error = compile_error(&[geo, ("main.mesh", "import \"geo\"\nfn main() -> Int:\n    let c = geo.Color.Red\n    return 0\n")]);
+    assert!(error.contains("written with a colon"), "{error}");
+    let error = compile_error(&[geo, ("main.mesh", "import \"geo\"\nfn f(c: geo.Color) -> Int:\n    return match c:\n        geo.Color:Nope => 1\n        _ => 2\nfn main() -> Int:\n    return 0\n")]);
+    assert!(error.contains("no variant 'Nope'"), "{error}");
+}
+
+// ── `Name:Variant` next to fields, records, values and annotations ──────────────────────
+
+#[test]
+fn capitalised_fields_and_record_keys_are_not_variants() {
+    // struct Color with a field Red; field reads, a record with capitalised keys and
+    // values, shorthand keys, and annotations with a space after the colon.
+    let value = run_project(&[(
+        "main.mesh",
+        "const Blue = 4\nstruct Color:\n    Red: Int\n    Green: Int\nfn red(c: Color) -> Int:\n    return c.Red\nfn main() -> Int:\n    let c = Color(1, 2)\n    let r = (Red: Blue, Green: 3)\n    let t = match r:\n        (Red:, Green:) => Red * 10 + Green\n    return red(c) * 1000 + r.Red * 100 + t\n",
+    )]);
+    assert_eq!(value, Value::Int(1000 + 400 + 43));
+}
+
+#[test]
+fn record_patterns_with_capitalised_keys() {
+    let value = run_project(&[(
+        "main.mesh",
+        "fn main() -> Int:\n    let r = (Red: 1, Green: 2)\n    let a = match r:\n        (Red: x, Green: y) => x * 10 + y\n    let b = match r:\n        (Red:, Green:) => Red + Green\n    return a * 100 + b\n",
+    )]);
+    assert_eq!(value, Value::Int(1203));
+}
+
+#[test]
+fn record_value_may_be_a_qualified_variant() {
+    let value = run_project(&[(
+        "main.mesh",
+        "enum Color:\n    Red\n    Green\nstruct Color2:\n    Red: Int\nfn main() -> Int:\n    let r = (Red: Color:Green)\n    let s = Color2(5)\n    return match r:\n        (Red: Color:Green) => s.Red\n        _ => 0\n",
+    )]);
+    assert_eq!(value, Value::Int(5));
+}
+
+#[test]
+fn record_key_without_a_space_is_read_as_a_variant_and_says_so() {
+    let error = compile_error(&[(
+        "main.mesh",
+        "const Blue = 4\nfn main() -> Int:\n    let r = (Red:Blue)\n    return 0\n",
+    )]);
+    assert!(error.contains("'Red' is not an enum") && error.contains("space after the colon"), "{error}");
+}
+
+#[test]
+fn struct_and_enum_with_one_name_in_a_module_is_an_error() {
+    let error = compile_error(&[(
+        "main.mesh",
+        "struct Color:\n    Red: Int\nenum Color:\n    Red\nfn main() -> Int:\n    return 0\n",
+    )]);
+    assert!(error.contains("Duplicate declaration of 'Color'"), "{error}");
+}
+
+#[test]
+fn value_named_like_an_enum_shadows_it_for_dot_not_for_colon() {
+    let value = run_project(&[(
+        "main.mesh",
+        "enum Color:\n    Red\n    Green\nfn pick(Color) -> Int:\n    return Color.Red\nfn main() -> Int:\n    let Color = (Red: 8, Green: 1)\n    let v = Color:Green\n    let n = match v:\n        :Green => Color.Red\n        _ => 0\n    return n * 10 + pick((Red: 2))\n",
+    )]);
+    assert_eq!(value, Value::Int(82));
+}
+
+#[test]
+fn dot_on_an_enum_without_a_shadowing_value_is_an_error() {
+    let error = compile_error(&[(
+        "main.mesh",
+        "enum Color:\n    Red\nfn main() -> Int:\n    let c = Color.Red\n    return 0\n",
+    )]);
+    assert!(error.contains("written with a colon: Color:Red"), "{error}");
+}
+
+#[test]
+fn fields_of_a_value_can_be_assigned() {
+    let value = run_project(&[(
+        "main.mesh",
+        "enum Color:\n    Red\nfn main() -> Int:\n    let Color = (Red: 1, Green: 2)\n    Color.Red = 5\n    Color.Green += 10\n    return Color.Red * 100 + Color.Green\n",
+    )]);
+    assert_eq!(value, Value::Int(512));
+}
+
+#[test]
+fn local_value_shadows_a_namespace_for_dot_but_not_for_variants() {
+    let value = run_project(&[
+        ("geo.mesh", "enum Shade:\n    Red\n    Blue\n"),
+        (
+            "main.mesh",
+            "import \"geo\"\nfn main() -> Int:\n    let geo = (Color: (Red: 3))\n    let s = geo.Shade:Blue\n    return match s:\n        :Blue => geo.Color.Red\n        _ => 0\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(3));
+}
+
+#[test]
+fn enum_in_a_namespace_is_reached_with_a_colon_and_its_dot_form_is_an_error() {
+    let error = compile_error(&[
+        ("geo.mesh", "enum Color:\n    Red\n"),
+        ("main.mesh", "import \"geo\"\nfn main() -> Int:\n    let c = geo.Color.Red\n    return 0\n"),
+    ]);
+    assert!(error.contains("written with a colon"), "{error}");
+}
+
+#[test]
+fn augmented_assignment_reaches_fields_and_elements() {
+    let value = run_project(&[(
+        "main.mesh",
+        "fn main() -> Int:\n    let p = (x: 1, y: 2)\n    p.y += 10\n    p.x *= 7\n    let a = [1, 2, 3]\n    a[1] += 5\n    return p.x * 1000 + p.y * 10 + a[1]\n",
+    )]);
+    assert_eq!(value, Value::Int(7000 + 120 + 7));
+}
+
+#[test]
+fn top_level_const_must_be_a_literal_when_main_exists() {
+    let error = compile_error(&[(
+        "main.mesh",
+        "const Color = (Red: 7)\nfn main() -> Int:\n    return Color.Red\n",
+    )]);
+    assert!(error.contains("top-level const 'Color' must be a literal"), "{error}");
 }
