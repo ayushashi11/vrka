@@ -849,6 +849,127 @@ mod tests {
     }
 
     #[test]
+    fn try_unwraps_an_ok_and_returns_the_err() {
+        let source = r#"
+            fn increment(text: String) -> Result[Int, String]:
+                let n = try text.to_int()
+                return :ok(n + 1)
+            fn main() -> Int:
+                let a = increment("41").unwrap_or(0)
+                let b = match increment("zz"):
+                    :ok(_) => 0
+                    :err(_) => 100
+                return a + b
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(142)));
+    }
+
+    #[test]
+    fn catch_matches_the_error_and_rethrow_passes_it_on() {
+        let source = r#"
+            fn read(text: String) -> Result[Int, String]:
+                let n = catch text.to_int():
+                    "invalid digit found in string" => -1
+                    e => rethrow
+                return :ok(n)
+            fn must_be_num(text: String) -> Result[Int, String]:
+                let n = catch text.to_int():
+                    _ => rethrow
+                return :ok(n)
+            fn main() -> Int:
+                let a = read("7").unwrap_or(0)
+                let b = read("zz").unwrap_or(0)
+                let c = must_be_num("zz").unwrap_or(1000)
+                return a * 10000 + b * 100 + c
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(70000 - 100 + 1000)));
+    }
+
+    #[test]
+    fn catch_covers_each_case_of_an_enum_error() {
+        let source = r#"
+            enum Bad:
+                empty
+                big(Int)
+            fn check(n: Int) -> Result[Int, Bad]:
+                if n == 0:
+                    return :err(:empty)
+                if n > 10:
+                    return :err(:big(n))
+                return :ok(n)
+            fn run(n: Int) -> Int:
+                return catch check(n):
+                    :empty => -1
+                    :big(m) => m * 2
+            fn main() -> Int:
+                return run(3) * 10000 + run(0) * 100 + run(20)
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(30000 - 100 + 40)));
+    }
+
+    #[test]
+    fn a_catch_that_leaves_an_error_uncovered_is_refused() {
+        let text_only = r#"
+            fn main() -> Int:
+                return catch "x".to_int():
+                    "nope" => 0
+            "#;
+        let error = crate::compile(text_only).err().expect("refused").to_string();
+        assert!(error.contains("'catch' does not cover every error"), "{error}");
+
+        let missing_case = r#"
+            enum Bad:
+                empty
+                big(Int)
+            fn check(n: Int) -> Result[Int, Bad]:
+                return :err(:empty)
+            fn main() -> Int:
+                return catch check(1):
+                    :empty => 0
+            "#;
+        let error = crate::compile(missing_case).err().expect("refused").to_string();
+        assert!(error.contains("missing :big"), "{error}");
+    }
+
+    #[test]
+    fn rethrow_outside_a_catch_is_refused() {
+        let source = r#"
+            fn f() -> Result[Int, String]:
+                return rethrow
+            "#;
+        assert!(crate::compile(source).is_err());
+    }
+
+    #[test]
+    fn get_and_div_give_results_on_every_engine() {
+        let source = r#"
+            fn main() -> Int:
+                let items = [10, 20, 30]
+                let a = items.get(1).unwrap_or(-1)
+                let b = items.get(3).unwrap_or(-1)
+                let c = 7.div(2).unwrap_or(-1)
+                let d = 7.div(0).unwrap_or(-1)
+                let text = match items.get(-2):
+                    :ok(_) => ""
+                    :err(e) => e
+                return a * 1000000 + b * 100000 + c * 10000 + d * 1000 + text.length
+            "#;
+        // 20 * 1000000, -1 * 100000, 3 * 10000, -1 * 1000, "index -2 is outside an array of length 3" (40)
+        assert_eq!(run_all(source), Ok(Value::Int(20_000_000 - 100_000 + 30_000 - 1_000 + 40)));
+        let vm = IonVM::new_native(build(source)).unwrap();
+        let native = vm.scheduler.native.as_ref().unwrap();
+        assert!(!native.skipped().iter().any(|(skipped, _)| skipped.ends_with("main")), "{:?}", native.skipped());
+    }
+
+    #[test]
+    fn an_index_out_of_range_and_a_zero_divisor_end_the_process() {
+        let index = "fn main() -> Int:\n    let items = [1, 2, 3]\n    return items[7]\n";
+        assert!(run(index).unwrap_err().contains("index 7 is outside an array of length 3"));
+        let divide = "fn split(a: Int, b: Int) -> Int:\n    return a / b\nfn main() -> Int:\n    return split(1, 0)\n";
+        assert!(run(divide).unwrap_err().contains("division by zero"));
+    }
+
+    #[test]
     fn processes_count_together_in_a_shared_array() {
         let source = r#"
             fn count(counts: shared [Int], n: Int):
