@@ -183,6 +183,36 @@ syntax_ffi_function!(
     }
 );
 
+syntax_ffi_function!(
+    MeshHover,
+    3,
+    FfiType::String,
+    "Describes the declaration at a 1-based line and column; empty string when unknown",
+    |args| {
+        let src = extract_string(&args[0])?;
+        let int = |v: &FfiValue| match v {
+            FfiValue::Integer(i) if *i >= 0 => Ok(*i as usize),
+            other => Err(FfiError::ArgumentType {
+                expected: "Integer".to_string(),
+                got: other.type_name().to_string(),
+            }),
+        };
+        let (line, col) = (int(&args[1])?, int(&args[2])?);
+        Ok(FfiValue::String(crate::syntax::hover::hover_at(&src, line, col).unwrap_or_default()))
+    }
+);
+
+syntax_ffi_function!(
+    MeshByteLen,
+    1,
+    FfiType::Int,
+    "Length of a string in UTF-8 bytes",
+    |args| {
+        let src = extract_string(&args[0])?;
+        Ok(FfiValue::Integer(src.len() as i64))
+    }
+);
+
 // ── 4. mesh_format(source: String) -> String ─────────────────────────────────
 syntax_ffi_function!(
     MeshFormat,
@@ -219,6 +249,8 @@ pub fn register_syntax_library(registry: &mut FfiRegistry) {
     registry.register(MeshLayout);
     registry.register(MeshCheck);
     registry.register(MeshCheckAt);
+    registry.register(MeshHover);
+    registry.register(MeshByteLen);
     registry.register(MeshFormat);
     registry.register(MeshParseAst);
 }
