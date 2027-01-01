@@ -128,8 +128,8 @@ fn diagnostic(message: String, line: usize, col: usize) -> FfiValue {
 
 /// Runs the same front end as `compile_with_path` (parse, prelude, imports,
 /// name resolution, type inference) and returns the first error found.
-/// Lines and columns are 1-based positions in `src`; type errors carry no
-/// position yet and are reported at 1:1.
+/// Lines and columns are 1-based positions in `src`. A type error is placed at
+/// the instruction whose constraint failed (1:1 if none was recorded).
 pub fn check_source(src: &str, path: Option<&str>) -> Vec<FfiValue> {
     let file = path.map(std::path::PathBuf::from);
     let mut module = match crate::syntax::parse_with_path(
@@ -156,7 +156,11 @@ pub fn check_source(src: &str, path: Option<&str>) -> Vec<FfiValue> {
     inferrer.register_program_declarations(&resolved, &module);
     match inferrer.infer_program(&ssa) {
         Ok(_) => Vec::new(),
-        Err(e) => vec![diagnostic(e.to_string(), 1, 1)],
+        Err(e) => {
+            let err = crate::CompileError::from_type_error(e, inferrer.error_span);
+            let (line, col) = err.location().unwrap_or((1, 1));
+            vec![diagnostic(err.to_string(), line, col)]
+        }
     }
 }
 
@@ -295,6 +299,17 @@ mod tests {
         let (msg, line, col) = first(&d);
         assert!(msg.contains("zzz"), "{msg}");
         assert_eq!((line, col), (5, 13));
+    }
+
+    #[test]
+    fn type_mismatch_reports_its_line() {
+        let src = "fn add(a: Int, b: Int) -> Int:\n    return a + b\n\nfn main():\n    let y = 1\n\n    let z = add(y, \"no\")\n    println(z)\n";
+        let (msg, line, col) = first(&check_source(src, None));
+        assert!(msg.contains("Type mismatch"), "{msg}");
+        assert_eq!((line, col), (7, 13));
+        // moving the offending call moves the reported line
+        let moved = format!("\n\n{src}");
+        assert_eq!(first(&check_source(&moved, None)).1, 9);
     }
 
     #[test]

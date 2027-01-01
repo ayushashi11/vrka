@@ -375,6 +375,9 @@ pub struct TypeInferrer {
     enum_methods: HashMap<String, HashMap<String, EnumMethod>>,
     enum_method_receivers: HashMap<String, Type>,
     active_this_type: Option<Type>,
+    /// Source position of the instruction or terminator whose constraint
+    /// first failed; set when `infer_function` returns an error.
+    pub error_span: Option<crate::syntax::token::Span>,
 }
 
 #[derive(Clone)]
@@ -394,6 +397,7 @@ impl TypeInferrer {
             enum_methods: HashMap::new(),
             enum_method_receivers: HashMap::new(),
             active_this_type: None,
+            error_span: None,
         }
     }
 
@@ -903,10 +907,19 @@ impl TypeInferrer {
 
             // Instructions
             for inst in &bb.instructions {
-                self.infer_instruction(inst)?;
+                if let Err(e) = self.infer_instruction(inst) {
+                    self.error_span.get_or_insert(inst.span);
+                    return Err(e);
+                }
             }
 
             // Terminator
+            let term_span = match &bb.terminator {
+                SsaTerminator::Return(_, span) => *span,
+                SsaTerminator::Branch { span, .. } | SsaTerminator::Match { span, .. } => *span,
+                _ => Default::default(),
+            };
+            let term_result = (|| -> Result<(), TypeError> {
             match &bb.terminator {
                 SsaTerminator::Return(Some(val), _) => {
                     let val_ty = self.val_types[val].clone();
@@ -928,6 +941,12 @@ impl TypeInferrer {
                     }
                 }
                 _ => {}
+            }
+            Ok(())
+            })();
+            if let Err(e) = term_result {
+                self.error_span.get_or_insert(term_span);
+                return Err(e);
             }
         }
 

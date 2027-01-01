@@ -211,7 +211,7 @@ fn main() -> anyhow::Result<()> {
     let type_maps = match inferrer.infer_program(&ssa) {
         Ok(maps) => maps,
         Err(e) => {
-            let err = CompileError::from(e);
+            let err = CompileError::from_type_error(e, inferrer.error_span);
             eprintln!("{}", err.format_with_source(&source_code, Some(file_label)));
             process::exit(1);
         }
