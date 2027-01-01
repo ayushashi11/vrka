@@ -2436,30 +2436,33 @@ mod tests {
     }
 
     #[test]
-    fn test_array_get_returns_option_enum_with_compiled_identity() {
-        let bytecode = crate::compile(
-            r#"
-            fn main() -> Option[Int]:
-                [10, 20].get(1)
-            "#,
-        )
-        .expect("program compiles");
-        let mut vm = IonVM::new(bytecode).expect("initialize VM");
-        vm.run().expect("run VM");
-        let Some(Value::Object(option)) = vm.entrypoint_return() else {
-            panic!("expected Option enum");
+    fn test_array_get_returns_result_enum_with_compiled_identity() {
+        let run = |source: &str| {
+            let bytecode = crate::compile(source).expect("program compiles");
+            let mut vm = IonVM::new(bytecode).expect("initialize VM");
+            vm.run().expect("run VM");
+            let Some(Value::Object(result)) = vm.entrypoint_return() else {
+                panic!("expected Result enum");
+            };
+            let result = result.read().expect("Result object is readable");
+            assert_eq!(
+                result.get_property("@"),
+                Some(Value::String("__ionvm.prelude.Result".to_string()))
+            );
+            assert!(result.prototype.is_some());
+            (result.get_property("@@"), result.get_property("@payload_0"))
         };
-        let option = option.read().expect("Option object is readable");
         assert_eq!(
-            option.get_property("@"),
-            Some(Value::String("__ionvm.prelude.Option".to_string()))
+            run("fn main() -> Result[Int, String]:\n    [10, 20].get(1)"),
+            (Some(Value::String("ok".to_string())), Some(Value::Int(20)))
         );
         assert_eq!(
-            option.get_property("@@"),
-            Some(Value::String("some".to_string()))
+            run("fn main() -> Result[Int, String]:\n    [10, 20].get(2)"),
+            (
+                Some(Value::String("err".to_string())),
+                Some(Value::String("index 2 is outside an array of length 2".to_string()))
+            )
         );
-        assert_eq!(option.get_property("@payload_0"), Some(Value::Int(20)));
-        assert!(option.prototype.is_some());
     }
 
     #[test]

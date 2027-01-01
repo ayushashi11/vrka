@@ -18,6 +18,13 @@ pub enum CompileError {
     #[error("Type error: {0}")]
     Type(#[from] TypeError),
 
+    #[error("Type error: {error} at line {line}:{col}")]
+    TypeAt {
+        error: TypeError,
+        line: usize,
+        col: usize,
+    },
+
     #[error("Codegen error: {0}")]
     Codegen(#[from] CodegenError),
 
@@ -32,6 +39,14 @@ pub enum CompileError {
 }
 
 impl CompileError {
+    /// Wraps a type error with the source position the inferrer recorded for it.
+    pub fn from_type_error(error: TypeError, span: Option<crate::syntax::Span>) -> Self {
+        match span {
+            Some(s) if s.line > 0 => CompileError::TypeAt { error, line: s.line, col: s.col },
+            _ => CompileError::Type(error),
+        }
+    }
+
     /// Extract line and column information if available for diagnostic display
     pub fn location(&self) -> Option<(usize, usize)> {
         match self {
@@ -49,6 +64,7 @@ impl CompileError {
                 SemaError::Custom { line, col, .. } => Some((*line, *col)),
                 SemaError::InFile { .. } => None,
             },
+            CompileError::TypeAt { line, col, .. } => Some((*line, *col)),
             _ => None,
         }
     }

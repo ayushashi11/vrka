@@ -151,6 +151,8 @@ pub enum SsaTerminator {
         default_bb: BlockId,
         /// Each arm looks at a message of its own type: the arms of `receive:` need not agree.
         selective: bool,
+        /// Every case of the target must be covered by an arm, or a catch-all arm must exist.
+        exhaustive: bool,
         span: Span,
     },
     Unreachable(Span),

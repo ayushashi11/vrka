@@ -322,7 +322,7 @@ impl<'a> SsaBuilder<'a> {
         }
         self.current_func.block_mut(skip_bb).predecessors.push(peek_bb);
         self.current_func.block_mut(peek_bb).terminator =
-            SsaTerminator::Match { target: message, arms: ssa_arms, default_bb: skip_bb, selective: true, span };
+            SsaTerminator::Match { target: message, arms: ssa_arms, default_bb: skip_bb, selective: true, exhaustive: false, span };
         self.current_bb = skip_bb;
         self.emit_void_inst(SsaOp::RecvNext, span);
         self.goto(skip_bb, loop_bb, span);
@@ -957,7 +957,7 @@ impl<'a> SsaBuilder<'a> {
                 }
             }
             Expr::Match { arms, selective: true, after, .. } => self.lower_selective_receive(arms, after.as_deref(), span),
-            Expr::Match { target, arms, .. } => {
+            Expr::Match { target, arms, exhaustive, .. } => {
                 let target_val = self.lower_expr(target);
                 let pre_match_bb = self.current_bb;
                 let default_bb = self.new_block("match_default");
@@ -965,6 +965,7 @@ impl<'a> SsaBuilder<'a> {
 
                 let mut ssa_arms = Vec::new();
                 let mut arm_results = Vec::new();
+                let mut last_end_bb = pre_match_bb;
                 let outer_envs = self.env_cache.clone();
 
                 for arm in arms {
@@ -994,6 +995,7 @@ impl<'a> SsaBuilder<'a> {
                     self.scopes.pop();
                     self.env_cache = outer_envs.clone();
                     let arm_end_bb = self.current_bb;
+                    last_end_bb = arm_end_bb;
                     if !self.current_func.block(arm_end_bb).is_terminated() {
                         self.goto(arm_end_bb, exit_bb, span);
                         arm_results.push((arm_end_bb, body_res));
@@ -1007,7 +1009,10 @@ impl<'a> SsaBuilder<'a> {
                     .push(pre_match_bb);
                 let default_defs = self.var_defs[&pre_match_bb].clone();
                 self.var_defs.insert(default_bb, default_defs);
-                self.goto(default_bb, exit_bb, span);
+                // An exhaustive match (a `catch`) never gets here, and must not give a value of its own.
+                if !*exhaustive {
+                    self.goto(default_bb, exit_bb, span);
+                }
 
                 // Terminate pre_match_bb with SsaTerminator::Match
                 self.current_func.block_mut(pre_match_bb).terminator = SsaTerminator::Match {
@@ -1015,6 +1020,7 @@ impl<'a> SsaBuilder<'a> {
                     arms: ssa_arms,
                     default_bb,
                     selective: false,
+                    exhaustive: *exhaustive,
                     span,
                 };
 
@@ -1022,6 +1028,10 @@ impl<'a> SsaBuilder<'a> {
                 let exits = self.current_func.block(exit_bb).predecessors.clone();
                 self.join_vars(pre_match_bb, &exits, exit_bb, span);
                 self.current_bb = exit_bb;
+                if *exhaustive && exits.is_empty() {
+                    // Every arm returned: nothing comes after the match.
+                    self.current_bb = last_end_bb;
+                }
 
                 // If arms produced values, join with a Phi
                 if !arm_results.is_empty() {

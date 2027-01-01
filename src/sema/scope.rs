@@ -215,6 +215,8 @@ impl ScopeManager {
                 "mesh_layout".to_string(),
                 "mesh_check".to_string(),
                 "mesh_check_at".to_string(),
+                "mesh_hover".to_string(),
+                "mesh_byte_len".to_string(),
                 "mesh_format".to_string(),
                 "mesh_parse_ast".to_string(),
             ],

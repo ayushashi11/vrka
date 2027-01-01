@@ -78,7 +78,9 @@ pub fn compile_with_path(
     let ssa = build_ssa_program(&resolved, &resolved.module);
     let mut inferrer = TypeInferrer::new();
     inferrer.register_program_declarations(&resolved, &resolved.module);
-    let type_maps = inferrer.infer_program(&ssa)?;
+    let type_maps = inferrer
+        .infer_program(&ssa)
+        .map_err(|e| CompileError::from_type_error(e, inferrer.error_span))?;
     let bytecode = CodeEmitter::emit_program_with_types(&ssa, Some(&type_maps));
     Ok(bytecode)
 }

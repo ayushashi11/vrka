@@ -1,5 +1,6 @@
 pub mod cst;
 pub mod format;
+pub mod hover;
 pub mod layout;
 pub mod lexer;
 pub mod parser;

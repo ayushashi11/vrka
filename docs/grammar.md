@@ -102,8 +102,34 @@ patterns check the type and variant tags before matching payloads.
 
 The prelude defines `Result[T, U]` with `:ok(T)` and `:err(U)` variants. Its
 methods include `is_ok`, `is_err`, `unwrap_or`, `map`, `map_err`, `and_then`,
-and `or_else`. `unwrap` and `unwrap_err` are not provided because Mesh does not
-yet have a panic or exception mechanism.
+and `or_else`. `unwrap` and `unwrap_err` are not provided: an error is a value, and
+a process ends only when an index is outside its array (`a[i]`) or an `Int` is
+divided by zero (`x / y`). `a.get(i)` and `x.div(y)` give a `Result[T, String]`
+instead.
+
+### try, catch and rethrow
+
+`try e` is a prefix expression on a `Result[T, E]`: it gives the `:ok` payload, and
+otherwise returns the `:err` from the enclosing function, which must itself return a
+`Result` whose error type is `E`.
+
+```
+let n = try text.to_int()
+```
+
+`catch e:` matches the error payload with arms like `match` does. An arm gives the
+value to continue with, or is `rethrow`, which returns the error from the enclosing
+function. `try e` is `catch e:` with the single arm `_ => rethrow`.
+
+```
+let n = catch text.to_int():
+    "invalid digit found in string" => 0
+    e => rethrow
+```
+
+The arms of a `catch` must cover every case of the error type, or the type check
+refuses the program; a `_` or binding arm covers all of them. `rethrow` is only
+allowed in the arms of a `catch`. `try`, `catch` and `rethrow` are keywords.
 
 The prelude also defines `Option[T]` with `:some(T)` and `:none` variants. Its
 methods include `is_some`, `is_none`, `unwrap_or`, `map`, `and_then`, and

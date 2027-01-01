@@ -128,8 +128,8 @@ fn diagnostic(message: String, line: usize, col: usize) -> FfiValue {
 
 /// Runs the same front end as `compile_with_path` (parse, prelude, imports,
 /// name resolution, type inference) and returns the first error found.
-/// Lines and columns are 1-based positions in `src`; type errors carry no
-/// position yet and are reported at 1:1.
+/// Lines and columns are 1-based positions in `src`. A type error is placed at
+/// the instruction whose constraint failed (1:1 if none was recorded).
 pub fn check_source(src: &str, path: Option<&str>) -> Vec<FfiValue> {
     let file = path.map(std::path::PathBuf::from);
     let module = match crate::syntax::parse_with_path(
@@ -155,7 +155,11 @@ pub fn check_source(src: &str, path: Option<&str>) -> Vec<FfiValue> {
     inferrer.register_program_declarations(&resolved, &resolved.module);
     match inferrer.infer_program(&ssa) {
         Ok(_) => Vec::new(),
-        Err(e) => vec![diagnostic(e.to_string(), 1, 1)],
+        Err(e) => {
+            let err = crate::CompileError::from_type_error(e, inferrer.error_span);
+            let (line, col) = err.location().unwrap_or((1, 1));
+            vec![diagnostic(err.to_string(), line, col)]
+        }
     }
 }
 
@@ -179,6 +183,36 @@ syntax_ffi_function!(
         let src = extract_string(&args[0])?;
         let path = extract_string(&args[1])?;
         Ok(FfiValue::Array(check_source(&src, Some(&path))))
+    }
+);
+
+syntax_ffi_function!(
+    MeshHover,
+    3,
+    FfiType::String,
+    "Describes the declaration at a 1-based line and column; empty string when unknown",
+    |args| {
+        let src = extract_string(&args[0])?;
+        let int = |v: &FfiValue| match v {
+            FfiValue::Integer(i) if *i >= 0 => Ok(*i as usize),
+            other => Err(FfiError::ArgumentType {
+                expected: "Integer".to_string(),
+                got: other.type_name().to_string(),
+            }),
+        };
+        let (line, col) = (int(&args[1])?, int(&args[2])?);
+        Ok(FfiValue::String(crate::syntax::hover::hover_at(&src, line, col).unwrap_or_default()))
+    }
+);
+
+syntax_ffi_function!(
+    MeshByteLen,
+    1,
+    FfiType::Int,
+    "Length of a string in UTF-8 bytes",
+    |args| {
+        let src = extract_string(&args[0])?;
+        Ok(FfiValue::Integer(src.len() as i64))
     }
 );
 
@@ -218,6 +252,8 @@ pub fn register_syntax_library(registry: &mut FfiRegistry) {
     registry.register(MeshLayout);
     registry.register(MeshCheck);
     registry.register(MeshCheckAt);
+    registry.register(MeshHover);
+    registry.register(MeshByteLen);
     registry.register(MeshFormat);
     registry.register(MeshParseAst);
 }
@@ -262,6 +298,17 @@ mod tests {
         let (msg, line, col) = first(&d);
         assert!(msg.contains("zzz"), "{msg}");
         assert_eq!((line, col), (5, 13));
+    }
+
+    #[test]
+    fn type_mismatch_reports_its_line() {
+        let src = "fn add(a: Int, b: Int) -> Int:\n    return a + b\n\nfn main():\n    let y = 1\n\n    let z = add(y, \"no\")\n    println(z)\n";
+        let (msg, line, col) = first(&check_source(src, None));
+        assert!(msg.contains("Type mismatch"), "{msg}");
+        assert_eq!((line, col), (7, 13));
+        // moving the offending call moves the reported line
+        let moved = format!("\n\n{src}");
+        assert_eq!(first(&check_source(&moved, None)).1, 9);
     }
 
     #[test]

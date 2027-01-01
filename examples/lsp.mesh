@@ -1,14 +1,15 @@
 # Mesh Language Server Protocol (LSP) Server
-# Implements JSON-RPC 2.0 framing, document synchronization, and textDocument/formatting.
+# Speaks JSON-RPC 2.0 over stdin/stdout (Content-Length framing). Run with
+# `lang --run --quiet examples/lsp.mesh` (see bin/mesh-lsp): stdout carries only LSP messages.
+# Implements document synchronization, diagnostics, hover, and textDocument/formatting.
 
 import "formatter.mesh";
 
-fn send_json(client_fd: Int, body: String):
-    let msg = "Content-Length: " + to_string(str_len(body)) + "\r\n\r\n" + body
-    tcp_send(client_fd, msg)
+fn send_json(body: String):
+    print("Content-Length: " + to_string(mesh_byte_len(body)) + "\r\n\r\n" + body)
 
-fn send_response(client_fd: Int, id_json: String, result_json: String):
-    send_json(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":" + result_json + "}")
+fn send_response(id_json: String, result_json: String):
+    send_json("{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":" + result_json + "}")
 
 fn uri_to_path(uri: String) -> String:
     if str_starts_with(uri, "file://"):
@@ -17,7 +18,7 @@ fn uri_to_path(uri: String) -> String:
 
 # Runs the compiler front end on the document and publishes the result.
 # Compiler positions are 1-based; LSP positions are 0-based.
-fn publish_diagnostics(client_fd: Int, uri: String, doc: String):
+fn publish_diagnostics(uri: String, doc: String):
     let diags = mesh_check_at(doc, uri_to_path(uri))
     let items = ""
     let i = 0
@@ -35,28 +36,28 @@ fn publish_diagnostics(client_fd: Int, uri: String, doc: String):
         if str_len(items) > 0:
             items = items + ","
         items = items + item
-    send_json(client_fd, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" + json_stringify(uri) + ",\"diagnostics\":[" + items + "]}}")
+    send_json("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" + json_stringify(uri) + ",\"diagnostics\":[" + items + "]}}")
 
-fn handle_lsp_message(client_fd: Int, body: String, current_doc: String) -> String:
+fn handle_lsp_message(body: String, current_doc: String) -> String:
     let method = json_get(body, "method").unwrap_or("")
     let id_json = json_stringify(json_get(body, "id").unwrap_or(0))
 
     if method == "initialize":
         let caps = "{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true}}"
-        send_response(client_fd, id_json, caps)
+        send_response(id_json, caps)
         return current_doc
 
     if method == "textDocument/didOpen":
         let doc = json_get(body, "params.textDocument.text").unwrap_or("")
         let uri = json_get(body, "params.textDocument.uri").unwrap_or("")
-        publish_diagnostics(client_fd, uri, doc)
+        publish_diagnostics(uri, doc)
         return doc
 
     if method == "textDocument/didChange":
         let uri = json_get(body, "params.textDocument.uri").unwrap_or("")
         let msg = json_parse(body)
         let doc = msg.params.contentChanges[0].text
-        publish_diagnostics(client_fd, uri, doc)
+        publish_diagnostics(uri, doc)
         return doc
 
     if method == "textDocument/formatting":
@@ -65,59 +66,52 @@ fn handle_lsp_message(client_fd: Int, body: String, current_doc: String) -> Stri
             doc = current_doc
         let formatted = mesh_format(doc)
         let edit = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":999999,\"character\":0}},\"newText\":" + json_stringify(formatted) + "}]"
-        send_response(client_fd, id_json, edit)
+        send_response(id_json, edit)
         return doc
 
     if method == "textDocument/hover":
-        let hover_res = "{\"contents\":\"Mesh Programming Language Toolchain\"}"
-        send_response(client_fd, id_json, hover_res)
+        let line = json_get(body, "params.position.line").unwrap_or(0)
+        let col = json_get(body, "params.position.character").unwrap_or(0)
+        let info = mesh_hover(current_doc, line + 1, col + 1)
+        if str_len(info) == 0:
+            send_response(id_json, "null")
+        else:
+            send_response(id_json, "{\"contents\":{\"kind\":\"plaintext\",\"value\":" + json_stringify(info) + "}}")
         return current_doc
 
     if method == "shutdown":
-        send_response(client_fd, id_json, "null")
+        send_response(id_json, "null")
         return current_doc
 
     return current_doc
 
-# A read may hold several Content-Length framed messages; handle each in turn.
-# Messages split across reads are not reassembled.
-fn handle_chunk(client_fd: Int, chunk: String, current_doc: String) -> String:
-    let doc = current_doc
-    let rest = chunk
-    let more = true
-    while more:
-        let h = str_index_of(rest, "Content-Length:")
-        let sep = str_index_of(rest, "\r\n\r\n")
-        if h < 0 or sep < 0:
-            more = false
+# Reads one framed message body; "" at end of input.
+fn read_message() -> String:
+    let len = 0
+    let reading = true
+    while reading:
+        let line = read_line()
+        if str_len(line) == 0:
+            return ""
+        let header = str_trim(line)
+        if str_len(header) == 0:
+            reading = false
         else:
-            let len = str_to_int(str_trim(str_slice(rest, h + 15, sep))).unwrap_or(0)
-            let start = sep + 4
-            doc = handle_lsp_message(client_fd, str_slice(rest, start, start + len), doc)
-            rest = str_slice(rest, start + len, str_len(rest))
-    return doc
+            if str_starts_with(header, "Content-Length:"):
+                len = str_to_int(str_trim(str_slice(header, 15, str_len(header)))).unwrap_or(0)
+    if len == 0:
+        return ""
+    return read_stdin(len)
 
-fn serve_client(client_fd: Int):
+fn main():
     let doc = ""
     let running = true
     while running:
-        let chunk = tcp_recv(client_fd, 262144)
-        if str_len(chunk) == 0:
+        let body = read_message()
+        if str_len(body) == 0:
             running = false
         else:
-            if str_index_of(chunk, "\"method\":\"exit\"") >= 0:
+            if json_get(body, "method").unwrap_or("") == "exit":
                 running = false
             else:
-                doc = handle_chunk(client_fd, chunk, doc)
-    tcp_close(client_fd)
-
-fn main():
-    let port = 9257
-    println("Starting Mesh LSP Server on port ", port, "...")
-    let listener = tcp_listen(port)
-    let running = true
-    while running:
-        let client_fd = tcp_accept(listener)
-        println("Accepted LSP client connection!")
-        serve_client(client_fd)
-        println("Client session completed.")
+                doc = handle_lsp_message(body, doc)

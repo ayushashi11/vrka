@@ -364,6 +364,20 @@ impl Builtins {
             doc: "Like mesh_check, with imports resolved relative to the given file path",
         });
         self.register(BuiltinFn {
+            name: "mesh_hover",
+            param_types: vec![Type::String, Type::Int, Type::Int],
+            is_variadic: false,
+            ret_type: Type::String,
+            doc: "Describes the declaration at a 1-based line and column of the source; empty string when unknown",
+        });
+        self.register(BuiltinFn {
+            name: "mesh_byte_len",
+            param_types: vec![Type::String],
+            is_variadic: false,
+            ret_type: Type::Int,
+            doc: "Length of a string in UTF-8 bytes (str_len counts characters)",
+        });
+        self.register(BuiltinFn {
             name: "mesh_format",
             param_types: vec![Type::String],
             is_variadic: false,

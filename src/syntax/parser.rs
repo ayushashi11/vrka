@@ -32,6 +32,10 @@ pub struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token,
     peeked: Option<Token>,
+    /// Counts the names and spans made up for `try`/`catch`, so that no two are alike.
+    synth: usize,
+    /// The error names of the enclosing `catch` arms: what `rethrow` returns.
+    catch_errs: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -41,6 +45,8 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             peeked: None,
+            synth: 0,
+            catch_errs: Vec::new(),
         }
     }
 
@@ -763,7 +769,80 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
+            TokenKind::Try => {
+                let kw = self.advance();
+                let operand = self.parse_unary_or_primary()?;
+                self.synth += 1;
+                let id = self.synth;
+                Ok(self.desugar_catch(id, kw.span, operand, None))
+            }
             _ => self.parse_postfix_expr(),
+        }
+    }
+
+    fn synth_span(&mut self, base: Span) -> Span {
+        self.synth += 1;
+        Span { col: base.col + self.synth, ..base }
+    }
+
+    fn synth_ident(&mut self, name: &str, base: Span) -> Expr {
+        Expr::Ident(name.to_string(), self.synth_span(base))
+    }
+
+    /// `return :err(name)`, as an expression.
+    fn err_return(&mut self, name: &str, base: Span) -> Expr {
+        let (atom_span, call_span, block_span) =
+            (self.synth_span(base), self.synth_span(base), self.synth_span(base));
+        let arg = self.synth_ident(name, base);
+        let err = Expr::Call {
+            callee: Box::new(Expr::Atom(":err".to_string(), atom_span)),
+            args: vec![arg],
+            span: call_span,
+        };
+        Expr::Block(Block {
+            stmts: vec![Stmt::Return { val: Some(err), span: block_span }],
+            tail_expr: None,
+            span: block_span,
+        })
+    }
+
+    /// `try e` and `catch e: arms`, as a `match` on the Result: `:ok(v)` gives v, and `:err(x)`
+    /// returns `:err(x)` from the function (`try`) or matches x against the arms (`catch`).
+    fn desugar_catch(&mut self, id: usize, kw: Span, target: Expr, arms: Option<Vec<MatchArm>>) -> Expr {
+        let (v, e) = (format!("__try_v{id}"), format!("__try_e{id}"));
+        let span = kw.merge(target.span());
+        let ok_pat = PatternNode::EnumVariant {
+            name: ":ok".to_string(),
+            args: vec![PatternNode::Bind(v.clone(), self.synth_span(kw))],
+            span: self.synth_span(kw),
+        };
+        let err_pat = PatternNode::EnumVariant {
+            name: ":err".to_string(),
+            args: vec![PatternNode::Bind(e.clone(), self.synth_span(kw))],
+            span: self.synth_span(kw),
+        };
+        let ok_body = self.synth_ident(&v, kw);
+        let err_body = match arms {
+            None => self.err_return(&e, kw),
+            Some(arms) => Expr::Match {
+                target: Box::new(self.synth_ident(&e, kw)),
+                arms,
+                selective: false,
+                after: None,
+                exhaustive: true,
+                span,
+            },
+        };
+        Expr::Match {
+            target: Box::new(target),
+            arms: vec![
+                MatchArm { pattern: ok_pat, body: ok_body, span },
+                MatchArm { pattern: err_pat, body: err_body, span },
+            ],
+            selective: false,
+            after: None,
+            exhaustive: false,
+            span,
         }
     }
 
@@ -1041,8 +1120,50 @@ impl<'a> Parser<'a> {
                     arms,
                     selective: false,
                     after: None,
+                    exhaustive: false,
                     span: kw.span.merge(rbrace.span),
                 })
+            }
+            TokenKind::Rethrow => {
+                let kw = self.advance();
+                let Some(name) = self.catch_errs.last().cloned() else {
+                    return Err(ParseError::new("'rethrow' is only allowed in a 'catch' arm", kw.span));
+                };
+                Ok(self.err_return(&name, kw.span))
+            }
+            TokenKind::Catch => {
+                let kw = self.advance();
+                let target = self.parse_expr()?;
+                if self.check(&TokenKind::Colon) {
+                    self.advance();
+                }
+                self.skip_terminators();
+                self.expect(&TokenKind::LBrace)?;
+                self.lexer.push_mode(LexMode::ExprMl);
+                // The name `rethrow` returns is made up before the arms, which mention it.
+                self.synth += 1;
+                let id = self.synth;
+                self.catch_errs.push(format!("__try_e{id}"));
+                let mut arms = Vec::new();
+                while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                    self.skip_terminators();
+                    if self.check(&TokenKind::RBrace) {
+                        break;
+                    }
+                    let pat = self.parse_pattern()?;
+                    self.expect(&TokenKind::FatArrow)?;
+                    let body = self.parse_expr()?;
+                    let span = pat.span().merge(body.span());
+                    arms.push(MatchArm { pattern: pat, body, span });
+                    if self.check(&TokenKind::Comma) || self.check(&TokenKind::Semicolon) {
+                        self.advance();
+                    }
+                    self.skip_terminators();
+                }
+                self.catch_errs.pop();
+                let rbrace = self.expect(&TokenKind::RBrace)?;
+                self.lexer.pop_mode();
+                Ok(self.desugar_catch(id, kw.span.merge(rbrace.span), target, Some(arms)))
             }
             TokenKind::Spawn => {
                 let kw = self.advance();
@@ -1141,6 +1262,7 @@ impl<'a> Parser<'a> {
                     arms,
                     selective: true,
                     after,
+                    exhaustive: false,
                     span: kw.span.merge(rbrace.span),
                 })
             }
