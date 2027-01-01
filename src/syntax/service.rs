@@ -5,7 +5,7 @@
 use crate::syntax::lexer::Lexer;
 use crate::syntax::token::TokenKind;
 use crate::syntax::{layout, parse};
-use crate::{TypeInferrer, build_ssa_program, resolve};
+use crate::{TypeInferrer, build_ssa_program};
 use std::collections::HashMap;
 use vm_ffi::{FfiError, FfiFunction, FfiRegistry, FfiResult, FfiType, FfiValue, RawFfiFunction};
 
@@ -115,7 +115,51 @@ syntax_ffi_function!(
     }
 );
 
-// ── 3. mesh_check(source: String) -> Array<Diagnostic> ───────────────────────
+// ── 3. mesh_check(source: String) / mesh_check_at(source, path) ──────────────
+
+fn diagnostic(message: String, line: usize, col: usize) -> FfiValue {
+    let mut map = HashMap::new();
+    map.insert("message".to_string(), FfiValue::String(message));
+    map.insert("line".to_string(), FfiValue::Integer(line as i64));
+    map.insert("col".to_string(), FfiValue::Integer(col as i64));
+    map.insert("severity".to_string(), FfiValue::Integer(1)); // Error
+    FfiValue::Object(map)
+}
+
+/// Runs the same front end as `compile_with_path` (parse, prelude, imports,
+/// name resolution, type inference) and returns the first error found.
+/// Lines and columns are 1-based positions in `src`; type errors carry no
+/// position yet and are reported at 1:1.
+pub fn check_source(src: &str, path: Option<&str>) -> Vec<FfiValue> {
+    let file = path.map(std::path::PathBuf::from);
+    let mut module = match crate::syntax::parse_with_path(
+        src,
+        file.clone().unwrap_or_else(|| std::path::PathBuf::from("<memory>")),
+    ) {
+        Ok(m) => m,
+        Err(e) => return vec![diagnostic(e.message, e.span.line, e.span.col)],
+    };
+    crate::ensure_prelude_imported(&mut module);
+    let loader = crate::ModuleLoader::new(
+        file.as_deref().and_then(|p| p.parent().map(|d| d.to_path_buf())),
+    );
+    let resolved = match crate::sema::resolve_with_loader(&module, loader) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = crate::CompileError::from(e);
+            let (line, col) = err.location().unwrap_or((1, 1));
+            return vec![diagnostic(err.to_string(), line, col)];
+        }
+    };
+    let ssa = build_ssa_program(&resolved, &module);
+    let mut inferrer = TypeInferrer::new();
+    inferrer.register_program_declarations(&resolved, &module);
+    match inferrer.infer_program(&ssa) {
+        Ok(_) => Vec::new(),
+        Err(e) => vec![diagnostic(e.to_string(), 1, 1)],
+    }
+}
+
 syntax_ffi_function!(
     MeshCheck,
     1,
@@ -123,50 +167,19 @@ syntax_ffi_function!(
     "Checks Mesh source for parse, semantic, or type errors",
     |args| {
         let src = extract_string(&args[0])?;
-        let mut diagnostics = Vec::new();
+        Ok(FfiValue::Array(check_source(&src, None)))
+    }
+);
 
-        // Pass 1: Parse
-        let module = match parse(&src) {
-            Ok(m) => m,
-            Err(e) => {
-                let mut map = HashMap::new();
-                map.insert("message".to_string(), FfiValue::String(e.message));
-                map.insert("line".to_string(), FfiValue::Integer(e.span.line as i64));
-                map.insert("col".to_string(), FfiValue::Integer(e.span.col as i64));
-                map.insert("severity".to_string(), FfiValue::Integer(1)); // Error
-                diagnostics.push(FfiValue::Object(map));
-                return Ok(FfiValue::Array(diagnostics));
-            }
-        };
-
-        // Pass 2: Semantic name resolution
-        let resolved = match resolve(&module) {
-            Ok(r) => r,
-            Err(e) => {
-                let mut map = HashMap::new();
-                map.insert("message".to_string(), FfiValue::String(e.to_string()));
-                map.insert("line".to_string(), FfiValue::Integer(e.line() as i64));
-                map.insert("col".to_string(), FfiValue::Integer(e.col() as i64));
-                map.insert("severity".to_string(), FfiValue::Integer(1));
-                diagnostics.push(FfiValue::Object(map));
-                return Ok(FfiValue::Array(diagnostics));
-            }
-        };
-
-        // Pass 3: MIR & Type inference
-        let ssa = build_ssa_program(&resolved, &module);
-        let mut inferrer = TypeInferrer::new();
-        inferrer.register_program_declarations(&resolved, &module);
-        if let Err(e) = inferrer.infer_program(&ssa) {
-            let mut map = HashMap::new();
-            map.insert("message".to_string(), FfiValue::String(e.to_string()));
-            map.insert("line".to_string(), FfiValue::Integer(1));
-            map.insert("col".to_string(), FfiValue::Integer(1));
-            map.insert("severity".to_string(), FfiValue::Integer(1));
-            diagnostics.push(FfiValue::Object(map));
-        }
-
-        Ok(FfiValue::Array(diagnostics))
+syntax_ffi_function!(
+    MeshCheckAt,
+    2,
+    FfiType::Array,
+    "Like mesh_check, but resolves imports relative to the given file path",
+    |args| {
+        let src = extract_string(&args[0])?;
+        let path = extract_string(&args[1])?;
+        Ok(FfiValue::Array(check_source(&src, Some(&path))))
     }
 );
 
@@ -178,147 +191,7 @@ syntax_ffi_function!(
     "Formats Mesh source code with standard 4-space indentation and spacing",
     |args| {
         let src = extract_string(&args[0])?;
-        let lines: Vec<&str> = src.split('\n').collect();
-        let mut out = String::new();
-        let mut indent_stack: Vec<usize> = vec![0];
-        let mut pending_indent = false;
-        let mut prev_blank = false;
-
-        for line in lines {
-            let expanded = line.replace('\t', "    ");
-            let trimmed = expanded.trim();
-            if trimmed.is_empty() {
-                if !prev_blank && !out.is_empty() {
-                    out.push('\n');
-                    prev_blank = true;
-                }
-                continue;
-            }
-            prev_blank = false;
-
-            let leading = expanded.len() - expanded.trim_start().len();
-
-            // Top-level declarations always reset indent to 0
-            if trimmed.starts_with("fn ")
-                || trimmed.starts_with("struct ")
-                || trimmed.starts_with("enum ")
-                || trimmed.starts_with("protocol ")
-                || trimmed.starts_with("impl ")
-                || trimmed.starts_with("import ")
-            {
-                indent_stack.truncate(1);
-                pending_indent = false;
-            } else if pending_indent {
-                if leading > *indent_stack.last().unwrap_or(&0) {
-                    indent_stack.push(leading);
-                }
-                pending_indent = false;
-            } else {
-                while indent_stack.len() > 1 && leading < *indent_stack.last().unwrap_or(&0) {
-                    indent_stack.pop();
-                }
-            }
-
-            let depth = indent_stack.len().saturating_sub(1);
-
-            // Dedent keyword 'else:' / 'elif ' by 1 if aligned with inner block
-            if (trimmed.starts_with("else:") || trimmed.starts_with("elif "))
-                && depth > 0
-                && leading <= *indent_stack.last().unwrap_or(&0)
-            {
-                // keep depth at matching if level
-            }
-
-            // Spacing normalization outside quotes
-            let mut formatted = String::new();
-            let mut in_str = false;
-            let mut quote_char = ' ';
-
-            for ch in trimmed.chars() {
-                if !in_str && (ch == '"' || ch == '\'') {
-                    in_str = true;
-                    quote_char = ch;
-                    formatted.push(ch);
-                } else if in_str && ch == quote_char {
-                    in_str = false;
-                    formatted.push(ch);
-                } else if in_str {
-                    formatted.push(ch);
-                } else {
-                    formatted.push(ch);
-                }
-            }
-
-            // Normalize spaces around commas outside strings
-            formatted = formatted.replace(" ,", ",");
-            formatted = formatted.replace(',', ", ");
-            while formatted.contains(",  ") {
-                formatted = formatted.replace(",  ", ", ");
-            }
-
-            // Normalize arrows
-            formatted = formatted.replace(" ->", " -> ");
-            formatted = formatted.replace("-> ", " -> ");
-            while formatted.contains("  ->  ") {
-                formatted = formatted.replace("  ->  ", " -> ");
-            }
-
-            // Normalize colons in type annotations and blocks
-            formatted = formatted.replace(" :", ":");
-            formatted = formatted.replace(':', ": ");
-            while formatted.contains(":  ") {
-                formatted = formatted.replace(":  ", ": ");
-            }
-            if formatted.ends_with(": ") {
-                formatted.pop();
-            }
-            // Preserve lowercase atom variants (:some, :none, etc.)
-            formatted = formatted.replace(": some", ":some");
-            formatted = formatted.replace(": none", ":none");
-            formatted = formatted.replace(": ok", ":ok");
-            formatted = formatted.replace(": err", ":err");
-            formatted = formatted.replace("Option: some", "Option:some");
-            formatted = formatted.replace("Result: ok", "Result:ok");
-            formatted = formatted.replace("Result: err", "Result:err");
-
-            // Binary operators spacing
-            formatted = formatted.replace(" = ", "=");
-            formatted = formatted.replace('=', " = ");
-            formatted = formatted.replace(" == ", "==");
-            formatted = formatted.replace("==", " == ");
-            formatted = formatted.replace(" != ", "!=");
-            formatted = formatted.replace("!=", " != ");
-            formatted = formatted.replace(" <= ", "<=");
-            formatted = formatted.replace("<=", " <= ");
-            formatted = formatted.replace(" >= ", ">=");
-            formatted = formatted.replace(">=", " >= ");
-            formatted = formatted.replace(" < ", "<");
-            formatted = formatted.replace('<', " < ");
-            formatted = formatted.replace("< =", "<=");
-            formatted = formatted.replace("<=", " <= ");
-            formatted = formatted.replace(" > ", ">");
-            formatted = formatted.replace('>', " > ");
-            formatted = formatted.replace("> =", ">=");
-            formatted = formatted.replace(">=", " >= ");
-            formatted = formatted.replace("- >", " -> ");
-            formatted = formatted.replace(" + ", "+");
-            formatted = formatted.replace('+', " + ");
-            while formatted.contains("  ") {
-                formatted = formatted.replace("  ", " ");
-            }
-            let formatted = formatted.trim();
-
-            let prefix = "    ".repeat(depth);
-            out.push_str(&prefix);
-            out.push_str(formatted);
-            out.push('\n');
-
-            if trimmed.ends_with(':') || trimmed.ends_with('{') {
-                pending_indent = true;
-            }
-        }
-
-        Ok(FfiValue::String(out))
+        Ok(FfiValue::String(crate::syntax::format::format_source(&src)))
     }
 );
 
@@ -345,6 +218,7 @@ pub fn register_syntax_library(registry: &mut FfiRegistry) {
     registry.register(MeshLex);
     registry.register(MeshLayout);
     registry.register(MeshCheck);
+    registry.register(MeshCheckAt);
     registry.register(MeshFormat);
     registry.register(MeshParseAst);
 }
@@ -360,4 +234,54 @@ pub fn ensure_syntax_library_registered() {
     ONCE.call_once(|| {
         vmm::builtin::native_lib::register_rust_plugin(register_syntax_library_ffi);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first(diags: &[FfiValue]) -> (String, i64, i64) {
+        match &diags[0] {
+            FfiValue::Object(m) => {
+                let int = |k: &str| match m.get(k) {
+                    Some(FfiValue::Integer(n)) => *n,
+                    _ => panic!("missing {k}"),
+                };
+                let msg = match m.get("message") {
+                    Some(FfiValue::String(s)) => s.clone(),
+                    _ => panic!("missing message"),
+                };
+                (msg, int("line"), int("col"))
+            }
+            other => panic!("not an object: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_points_at_the_real_line_and_column() {
+        let d = check_source("fn main():\n\n    # note\n    let a = 1\n    let b = zzz\n", None);
+        let (msg, line, col) = first(&d);
+        assert!(msg.contains("zzz"), "{msg}");
+        assert_eq!((line, col), (5, 13));
+    }
+
+    #[test]
+    fn check_accepts_the_prelude_result_type() {
+        let src = "fn half(s: String) -> Result[Int, String]:\n    return match s.to_int():\n        :ok(n) => :ok(n / 2)\n        :err(e) => :err(e)\nfn main():\n    return match half(\"10\"):\n        :ok(n) => n\n        :err(_) => -1\n";
+        assert!(check_source(src, None).is_empty());
+    }
+
+    #[test]
+    fn check_accepts_receive_with_arms() {
+        let src = "fn main():\n    let me = 0\n    receive:\n        (op: \"go\", n: k) => me = k\n";
+        let d = check_source(src, None);
+        assert!(d.is_empty(), "{d:?}");
+    }
+
+    #[test]
+    fn parse_errors_have_real_positions() {
+        let d = check_source("fn main():\n    let = 1\n", None);
+        let (_, line, _) = first(&d);
+        assert_eq!(line, 2);
+    }
 }

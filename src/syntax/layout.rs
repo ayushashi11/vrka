@@ -34,6 +34,8 @@ pub enum LayoutTokKind {
 pub struct LayoutTok {
     pub kind: LayoutTokKind,
     pub text: String,
+    /// 0-based byte column in the line, after leading whitespace was stripped.
+    pub col: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +69,8 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             break;
         }
 
+        let tok_start = i;
+
         // String literals: "..." or '...'
         if b == b'"' || b == b'\'' {
             let quote = b;
@@ -84,6 +88,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             }
             toks.push(LayoutTok {
                 kind: LayoutTokKind::StringLit,
+                col: tok_start,
                 text: line[start..i].to_string(),
             });
             continue;
@@ -98,6 +103,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             }
             toks.push(LayoutTok {
                 kind: LayoutTokKind::Atom,
+                col: tok_start,
                 text: line[start..i].to_string(),
             });
             continue;
@@ -107,6 +113,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
         if b == b'-' && i + 1 < n && bytes[i + 1] == b'>' {
             toks.push(LayoutTok {
                 kind: LayoutTokKind::Arrow,
+                col: tok_start,
                 text: "->".to_string(),
             });
             i += 2;
@@ -117,6 +124,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
         if b == b'=' && i + 1 < n && bytes[i + 1] == b'>' {
             toks.push(LayoutTok {
                 kind: LayoutTokKind::FatArrow,
+                col: tok_start,
                 text: "=>".to_string(),
             });
             i += 2;
@@ -128,6 +136,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             b':' => {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::Colon,
+                    col: tok_start,
                     text: ":".to_string(),
                 });
                 i += 1;
@@ -136,6 +145,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             b',' => {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::Comma,
+                    col: tok_start,
                     text: ",".to_string(),
                 });
                 i += 1;
@@ -144,6 +154,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             b';' => {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::Semicolon,
+                    col: tok_start,
                     text: ";".to_string(),
                 });
                 i += 1;
@@ -152,6 +163,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             b'(' => {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::LParen,
+                    col: tok_start,
                     text: "(".to_string(),
                 });
                 i += 1;
@@ -160,6 +172,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             b')' => {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::RParen,
+                    col: tok_start,
                     text: ")".to_string(),
                 });
                 i += 1;
@@ -168,6 +181,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             b'[' => {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::LBracket,
+                    col: tok_start,
                     text: "[".to_string(),
                 });
                 i += 1;
@@ -176,6 +190,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             b']' => {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::RBracket,
+                    col: tok_start,
                     text: "]".to_string(),
                 });
                 i += 1;
@@ -184,6 +199,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             b'{' => {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::LBrace,
+                    col: tok_start,
                     text: "{".to_string(),
                 });
                 i += 1;
@@ -192,6 +208,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             b'}' => {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::RBrace,
+                    col: tok_start,
                     text: "}".to_string(),
                 });
                 i += 1;
@@ -202,12 +219,14 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
                     if i + 2 < n && bytes[i + 2] == b'=' {
                         toks.push(LayoutTok {
                             kind: LayoutTokKind::Op,
+                            col: tok_start,
                             text: "..=".to_string(),
                         });
                         i += 3;
                     } else {
                         toks.push(LayoutTok {
                             kind: LayoutTokKind::Op,
+                            col: tok_start,
                             text: "..".to_string(),
                         });
                         i += 2;
@@ -215,6 +234,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
                 } else {
                     toks.push(LayoutTok {
                         kind: LayoutTokKind::Dot,
+                        col: tok_start,
                         text: ".".to_string(),
                     });
                     i += 1;
@@ -237,11 +257,13 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
                 }
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::FloatLit,
+                    col: tok_start,
                     text: line[start..i].to_string(),
                 });
             } else {
                 toks.push(LayoutTok {
                     kind: LayoutTokKind::IntLit,
+                    col: tok_start,
                     text: line[start..i].to_string(),
                 });
             }
@@ -256,6 +278,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             }
             toks.push(LayoutTok {
                 kind: LayoutTokKind::Name,
+                col: tok_start,
                 text: line[start..i].to_string(),
             });
             continue;
@@ -269,6 +292,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
             }
             toks.push(LayoutTok {
                 kind: LayoutTokKind::Op,
+                col: tok_start,
                 text: line[start..i].to_string(),
             });
             continue;
@@ -277,6 +301,7 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
         // Fallback for single char
         toks.push(LayoutTok {
             kind: LayoutTokKind::Other,
+            col: tok_start,
             text: line[i..i + 1].to_string(),
         });
         i += 1;
@@ -285,7 +310,31 @@ fn lex_line(line: &str) -> Vec<LayoutTok> {
     toks
 }
 
-fn ends_with_terminator(out: &[String]) -> bool {
+/// Output token stream that remembers where in the source each token came from.
+struct Out {
+    toks: Vec<String>,
+    /// Source (line, col), both 1-based, of each token in `toks`.
+    pos: Vec<(usize, usize)>,
+    /// Position given to tokens pushed next (synthetic `{`, `}` and `;` inherit it).
+    cur: (usize, usize),
+}
+
+impl Out {
+    fn new() -> Self {
+        Out { toks: Vec::new(), pos: Vec::new(), cur: (1, 1) }
+    }
+
+    fn push(&mut self, text: String) {
+        self.toks.push(text);
+        self.pos.push(self.cur);
+    }
+
+    fn last(&self) -> Option<&String> {
+        self.toks.last()
+    }
+}
+
+fn ends_with_terminator(out: &Out) -> bool {
     if let Some(last) = out.last() {
         last == "{" || last == ";" || last == "," || last == ":" || last == "->" || last == "=>"
     } else {
@@ -297,7 +346,7 @@ fn dedent(
     leading: usize,
     indent_stack: &mut Vec<usize>,
     open_blocks: &mut Vec<OpenBlock>,
-    out: &mut Vec<String>,
+    out: &mut Out,
     pending: Option<&mut Vec<Pending>>,
 ) {
     let mut closed = 0;
@@ -330,13 +379,29 @@ fn dedent(
 
 /// Convert indented Mesh source into brace-delimited source code.
 pub fn layout(src: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
+    layout_with_map(src).0
+}
+
+/// One entry of the position map returned by [`layout_with_map`]: the token
+/// that starts at byte `offset` of the laid-out text came from `line`:`col`
+/// (1-based) of the original source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PosEntry {
+    pub offset: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Like [`layout`], but also returns where every token of the result came from,
+/// so that errors found later can point into the original source.
+pub fn layout_with_map(src: &str) -> (String, Vec<PosEntry>) {
+    let mut out = Out::new();
     let mut indent_stack: Vec<usize> = vec![0];
     let mut bracket_depth: usize = 0;
     let mut pending: Vec<Pending> = Vec::new();
     let mut open_blocks: Vec<OpenBlock> = Vec::new();
 
-    for raw_line in src.lines() {
+    for (line_idx, raw_line) in src.lines().enumerate() {
         let expanded = raw_line.replace('\t', "    ");
         let stripped = expanded.trim_start();
 
@@ -346,6 +411,7 @@ pub fn layout(src: &str) -> String {
         }
 
         let leading = expanded.len() - stripped.len();
+        out.cur = (line_idx + 1, leading + 1);
 
         // ── Open pending blocks / dedent ──────────────────────────────
         if !pending.is_empty() {
@@ -387,6 +453,7 @@ pub fn layout(src: &str) -> String {
         let mut tok_idx = 0;
         while tok_idx < line_toks.len() {
             let tok = &line_toks[tok_idx];
+            out.cur.1 = leading + tok.col + 1;
 
             match tok.kind {
                 LayoutTokKind::LParen => {
@@ -545,6 +612,7 @@ pub fn layout(src: &str) -> String {
                             out.push(tok.text.clone());
                             out.push("{".to_string());
                             for bt in &body_toks {
+                                out.cur.1 = leading + bt.col + 1;
                                 out.push(bt.text.clone());
                             }
                             if !body_toks.is_empty() && !ends_with_terminator(&out) {
@@ -558,6 +626,7 @@ pub fn layout(src: &str) -> String {
                                     | LayoutTokKind::LBracket
                                     | LayoutTokKind::LBrace => {
                                         bracket_depth += 1;
+                                        out.cur.1 = leading + st.col + 1;
                                         out.push(st.text);
                                     }
                                     LayoutTokKind::RParen
@@ -579,6 +648,7 @@ pub fn layout(src: &str) -> String {
                                             }
                                         }
                                         bracket_depth = bracket_depth.saturating_sub(1);
+                                        out.cur.1 = leading + st.col + 1;
                                         out.push(st.text);
                                     }
                                     LayoutTokKind::Comma => {
@@ -599,6 +669,7 @@ pub fn layout(src: &str) -> String {
                                         out.push(",".to_string());
                                     }
                                     _ => {
+                                        out.cur.1 = leading + st.col + 1;
                                         out.push(st.text);
                                     }
                                 }
@@ -642,7 +713,16 @@ pub fn layout(src: &str) -> String {
         out.push(";".to_string());
     }
 
-    out.join(" ")
+    let mut text = String::new();
+    let mut map = Vec::with_capacity(out.toks.len());
+    for (tok, (line, col)) in out.toks.iter().zip(out.pos.iter()) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        map.push(PosEntry { offset: text.len(), line: *line, col: *col });
+        text.push_str(tok);
+    }
+    (text, map)
 }
 
 #[cfg(test)]
