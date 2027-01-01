@@ -429,12 +429,21 @@ impl<'a> SsaBuilder<'a> {
         None
     }
 
+    /// The value of the static that the name at `span` refers to.
+    fn static_init(&self, span: Span) -> Option<Expr> {
+        match self.resolved.var_resolutions.get(&span) {
+            Some(ResolvedVar::Global { name, .. }) => self.resolved.statics.get(name).cloned(),
+            _ => None,
+        }
+    }
+
     pub fn lower_stmt(&mut self, stmt: &Stmt) {
         if self.current_func.block(self.current_bb).is_terminated() {
             return;
         }
 
         match stmt {
+            Stmt::Const { is_static: true, .. } => {}
             Stmt::Let { name, init, .. } | Stmt::Const { name, init, .. } => {
                 let val = self.lower_expr(init);
                 self.declare_var(name, val);
@@ -661,6 +670,8 @@ impl<'a> SsaBuilder<'a> {
                 }
                 if let Some(val) = self.get_var(name) {
                     val
+                } else if let Some(init) = self.static_init(span) {
+                    self.lower_expr(&init)
                 } else if let Some(lit) = match self.resolved.var_resolutions.get(&span) {
                     Some(ResolvedVar::Global { name: compiled, .. }) => {
                         self.resolved.top_level_consts.get(compiled)
@@ -824,7 +835,9 @@ impl<'a> SsaBuilder<'a> {
                     self.resolved.var_resolutions.get(&span)
                 {
                     // `module.name`
-                    if let Some(lit) = self.resolved.top_level_consts.get(name) {
+                    if let Some(init) = self.resolved.statics.get(name).cloned() {
+                        self.lower_expr(&init)
+                    } else if let Some(lit) = self.resolved.top_level_consts.get(name) {
                         let val = self.current_func.new_value(Some(field.clone()), span);
                         self.current_func.const_values.insert(val, lit.clone());
                         val

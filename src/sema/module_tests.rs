@@ -544,3 +544,78 @@ fn top_level_const_must_be_a_literal_when_main_exists() {
     )]);
     assert!(error.contains("top-level const 'Color' must be a literal"), "{error}");
 }
+
+// ── `static`: module-level records and arrays ──────────────────────────────────────────
+
+const GEO_STATICS: &str = "static Origin = (x: 3, y: 4)\nstatic Pts = [1, 2, 3]\nstatic Both = (o: Origin, n: -5, t: (1, 2))\nfn norm2() -> Int:\n    return Origin.x * Origin.x + Origin.y * Origin.y\n";
+
+#[test]
+fn static_objects_are_read_through_the_namespace_and_by_name() {
+    let value = run_project(&[
+        ("geo.mesh", GEO_STATICS),
+        (
+            "main.mesh",
+            "import \"geo\"\nstatic Local = (a: 10)\nfn main() -> Int:\n    let mine = geo.Origin\n    mine.x = 100\n    return geo.Origin.x * 1000 + geo.Pts[2] * 100 + geo.norm2() + Local.a + geo.Both.o.y + mine.x - 5\n",
+        ),
+    ]);
+    // `mine` is a copy, so changing it leaves `geo.Origin` alone.
+    assert_eq!(value, Value::Int(3434));
+}
+
+#[test]
+fn static_objects_can_be_destructured_out_of_an_import() {
+    let value = run_project(&[
+        ("geo.mesh", GEO_STATICS),
+        (
+            "main.mesh",
+            "import (Origin:, Pts: P) from \"geo\"\nfn main() -> Int:\n    return Origin.y + P[0]\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(5));
+}
+
+#[test]
+fn static_in_a_module_without_main_and_with_an_array_copy() {
+    let value = run_project(&[(
+        "main.mesh",
+        "static A = [10, 20]\nfn main() -> Int:\n    let s = A\n    s[0] = 99\n    return A[0] * 1000 + s[0]\n",
+    )]);
+    assert_eq!(value, Value::Int(10099));
+}
+
+#[test]
+fn a_static_cannot_be_assigned_to() {
+    for body in ["O.x = 1", "O.x += 1", "O.a[0] = 1", "O.a[0] += 1"] {
+        let error = compile_error(&[(
+            "main.mesh",
+            &format!("static O = (x: 1, a: [1])\nfn main() -> Int:\n    {body}\n    return 0\n"),
+        )]);
+        assert!(error.contains("A static cannot be assigned to"), "{body}: {error}");
+    }
+    let error = compile_error(&[
+        ("geo.mesh", "static Origin = (x: 1)\n"),
+        ("main.mesh", "import \"geo\"\nfn main() -> Int:\n    geo.Origin.x = 2\n    return 0\n"),
+    ]);
+    assert!(error.contains("A static cannot be assigned to"), "{error}");
+}
+
+#[test]
+fn a_static_holds_only_literals_and_earlier_statics() {
+    for src in [
+        "fn f() -> Int:\n    return 1\nstatic A = (x: f())\nfn main() -> Int:\n    return 0\n",
+        "static A = (x: B)\nstatic B = (y: 1)\nfn main() -> Int:\n    return 0\n",
+        "static A = 1 + 2\nfn main() -> Int:\n    return 0\n",
+    ] {
+        let error = compile_error(&[("main.mesh", src)]);
+        assert!(error.contains("may only hold literals"), "{src}: {error}");
+    }
+}
+
+#[test]
+fn a_static_and_another_name_clash() {
+    let error = compile_error(&[(
+        "main.mesh",
+        "static O = (x: 2)\nstatic O = (x: 3)\nfn main() -> Int:\n    return 0\n",
+    )]);
+    assert!(error.contains("Duplicate declaration of 'O'"), "{error}");
+}

@@ -316,6 +316,8 @@ pub enum Stmt {
         name: String,
         type_ann: Option<TypeAnn>,
         init: Expr,
+        /// `static`: a module-level object built from literals, never assigned to.
+        is_static: bool,
         span: Span,
     },
     Assign {

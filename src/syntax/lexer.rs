@@ -360,6 +360,7 @@ impl<'a> Lexer<'a> {
                 "import" => TokenKind::Import,
                 "let" => TokenKind::Let,
                 "const" => TokenKind::Const,
+                "static" => TokenKind::Static,
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
