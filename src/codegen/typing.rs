@@ -908,6 +908,57 @@ mod tests {
     }
 
     #[test]
+    fn an_error_that_reaches_the_top_of_main_ends_the_process() {
+        // `try` in a main that doesn't return a Result, in one that does, and a `rethrow`.
+        for source in [
+            "fn main() -> Int:\n    let n = try \"zz\".to_int()\n    return n\n",
+            "fn main() -> Result[Int, String]:\n    let n = try \"zz\".to_int()\n    return :ok(n)\n",
+            "fn main() -> Int:\n    return catch \"zz\".to_int():\n        \"other\" => 0\n        e => rethrow\n",
+        ] {
+            let error = run_all(source).unwrap_err();
+            assert!(error.contains("in 'main': invalid digit found in string"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_catch_in_main_can_recover_and_a_try_that_succeeds_goes_on() {
+        let source = r#"
+            fn main() -> Int:
+                let a = try "40".to_int()
+                let b = catch "zz".to_int():
+                    _ => 2
+                return a + b
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(42)));
+        let vm = IonVM::new_native(build(source)).unwrap();
+        let native = vm.scheduler.native.as_ref().unwrap();
+        assert!(!native.skipped().iter().any(|(skipped, _)| skipped.ends_with("main")), "{:?}", native.skipped());
+    }
+
+    #[test]
+    fn a_rethrow_arm_covers_the_rest_of_the_error_type() {
+        let source = r#"
+            enum Bad:
+                empty
+                big(Int)
+            fn check(n: Int) -> Result[Int, Bad]:
+                if n == 0:
+                    return :err(:empty)
+                return :err(:big(n))
+            fn run(n: Int) -> Result[Int, Bad]:
+                let v = catch check(n):
+                    :empty => 7
+                    _ => rethrow
+                return :ok(v)
+            fn main() -> Int:
+                let a = run(0).unwrap_or(-1)
+                let b = run(5).unwrap_or(-1)
+                return a * 10 + b
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(69)));
+    }
+
+    #[test]
     fn a_catch_that_leaves_an_error_uncovered_is_refused() {
         let text_only = r#"
             fn main() -> Int:
