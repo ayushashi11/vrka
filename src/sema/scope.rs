@@ -129,8 +129,6 @@ pub struct ScopeManager {
     pub global_compiled_names: HashMap<String, String>,
     pub namespaces: HashMap<String, Vec<String>>, // namespace name -> list of child symbols / namespaces
     pub enum_variants: HashMap<String, (String, Span)>, // variant_name -> (enum_name, span) of the module being resolved
-    /// Names that several `from m import *` provide; using one is an error.
-    pub ambiguous: HashMap<String, Vec<String>>,
 }
 
 impl ScopeManager {
@@ -273,7 +271,6 @@ impl ScopeManager {
             global_compiled_names: HashMap::new(),
             namespaces,
             enum_variants: HashMap::new(),
-            ambiguous: HashMap::new(),
         }
     }
 
@@ -357,17 +354,6 @@ impl ScopeManager {
                     .unwrap_or_else(|| name.to_string()),
                 span,
             });
-        }
-
-        if let Some(sources) = self.ambiguous.get(name) {
-            return Err(SemaError::custom(
-                format!(
-                    "'{}' is ambiguous: it is defined in {}",
-                    name,
-                    sources.join(" and ")
-                ),
-                span,
-            ));
         }
 
         // 3b. Try registered VM builtins

@@ -147,9 +147,9 @@ protocol-member ::= field-definition
 impl-definition ::= "impl" type [ "for" type ] block
 
 import-declaration ::= "import" module-name [ "as" identifier ]
-                     | "from" module-name "import" ( "*" | import-name { "," import-name } )
+                     | "import" "(" import-key { "," import-key } ")" "from" module-name
 module-name         ::= dotted-name | string
-import-name         ::= identifier [ "as" identifier ]
+import-key          ::= identifier ":" [ identifier ]
 ```
 
 ### Modules
@@ -162,8 +162,10 @@ names a namespace of the compiler.
 
 * `import m` binds the namespace `m` (for `import foo.bar`, `bar`; `import m as n`
   binds `n`): `m.f()`, `m.Type`, `m.Color.Red`.
-* `from m import a, T as U` binds those definitions by name; `from m import *` binds all
-  of them. A name two `*` imports both provide is an error where it is used.
+* `import (sqrt:, Vec2: Vec) from maths` destructures like a record pattern: `sqrt:` binds
+  `sqrt`, `Vec2: Vec` binds `Vec` to maths' `Vec2`. A key may name a function, struct, enum,
+  protocol or constant, and binds the value and type meaning of the name together. Only names
+  can be bound; a key the module does not define is an error naming the module and the key.
 * Everything a module defines is visible to its importers (there is no `pub` yet), but
   what a module imports is not.
 * A name defined twice in a module, or imported twice (or imported and defined), is an

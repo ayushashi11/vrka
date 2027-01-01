@@ -120,8 +120,6 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_item(&mut self) -> Result<Item, ParseError> {
-        let from_import = self.check_contextual("from")
-            && matches!(self.peek().kind, TokenKind::String(_) | TokenKind::Ident(_));
         match &self.current.kind {
             TokenKind::Fn => {
                 let decl = self.parse_fn_def()?;
@@ -145,11 +143,6 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Import => {
                 let decl = self.parse_import_decl()?;
-                Ok(Item::Decl(Decl::Import(decl)))
-            }
-            // `from` is not a keyword: it starts an import only before a module name.
-            TokenKind::Ident(word) if word == "from" && from_import => {
-                let decl = self.parse_from_import_decl()?;
                 Ok(Item::Decl(Decl::Import(decl)))
             }
             _ => {
@@ -430,9 +423,12 @@ impl<'a> Parser<'a> {
         matches!(&self.current.kind, TokenKind::Ident(name) if name == word)
     }
 
-    /// `import m`, `import m as alias`
+    /// `import m`, `import m as alias`, `import (a:, B: C) from m`
     pub fn parse_import_decl(&mut self) -> Result<ImportDef, ParseError> {
         let start_tok = self.expect(&TokenKind::Import)?;
+        if self.check(&TokenKind::LParen) {
+            return self.parse_destructuring_import(start_tok.span);
+        }
         let (target, mut end_span) = self.parse_import_target()?;
         let mut alias = None;
         if self.check_contextual("as") {
@@ -451,47 +447,61 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `from m import a, b as c` or `from m import *`
-    pub fn parse_from_import_decl(&mut self) -> Result<ImportDef, ParseError> {
-        let start_tok = self.advance(); // `from`
-        let (target, _) = self.parse_import_target()?;
-        self.expect(&TokenKind::Import)?;
-        let mut end_span;
-        let binding = if self.check(&TokenKind::Star) {
-            end_span = self.current.span;
-            self.advance();
-            ImportBinding::Star
-        } else {
-            let mut names = Vec::new();
-            loop {
-                let name_span = self.current.span;
-                let name = self.parse_ident_name()?;
-                end_span = name_span;
-                let mut alias = None;
-                if self.check_contextual("as") {
-                    self.advance();
-                    end_span = self.current.span;
-                    alias = Some(self.parse_ident_name()?);
-                }
-                names.push(ImportName {
-                    name,
-                    alias,
-                    span: name_span.merge(end_span),
-                });
-                if !self.match_token(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            ImportBinding::Names(names)
+    /// `import (sqrt:, Vec2: Vec) from maths`: the pattern is a record pattern whose keys name
+    /// definitions of the module.
+    fn parse_destructuring_import(&mut self, start: Span) -> Result<ImportDef, ParseError> {
+        let pattern = self.parse_pattern()?;
+        let PatternNode::Struct {
+            name: None, fields, ..
+        } = pattern
+        else {
+            return Err(ParseError::new(
+                "Expected a record pattern like (name:, other: alias) after 'import'",
+                start,
+            ));
         };
-        let span = start_tok.span.merge(end_span);
+        let mut names = Vec::new();
+        for field in fields {
+            match field {
+                StructPatternNode::Shorthand { key, span } => names.push(ImportName {
+                    name: key,
+                    alias: None,
+                    span,
+                }),
+                StructPatternNode::KeyValue { key, value, span } => match *value {
+                    PatternNode::Bind(bound, _) => names.push(ImportName {
+                        name: key,
+                        alias: Some(bound),
+                        span,
+                    }),
+                    PatternNode::Wildcard(_) => {}
+                    other => {
+                        return Err(ParseError::new(
+                            format!(
+                                "Only names can be bound by an import, found a pattern for '{}'",
+                                key
+                            ),
+                            other.span(),
+                        ));
+                    }
+                },
+            }
+        }
+        if !self.check_contextual("from") {
+            return Err(ParseError::new(
+                format!("Expected 'from' after the import pattern, found '{}'", self.current.kind),
+                self.current.span,
+            ));
+        }
+        self.advance();
+        let (target, end_span) = self.parse_import_target()?;
         if self.check(&TokenKind::Semicolon) {
             self.advance();
         }
         Ok(ImportDef {
             target,
-            binding,
-            span,
+            binding: ImportBinding::Names(names),
+            span: start.merge(end_span),
         })
     }
 

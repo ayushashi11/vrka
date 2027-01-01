@@ -47,7 +47,7 @@ pub fn ensure_prelude_imported(module: &mut syntax::Module) {
             0,
             syntax::Item::Decl(syntax::Decl::Import(syntax::ImportDef {
                 target: syntax::ImportTarget::Path("__ionvm.prelude".to_string()),
-                binding: syntax::ImportBinding::Star,
+                binding: syntax::ImportBinding::Namespace { alias: None },
                 span: syntax::Span::new(0, 0, 1, 1),
             })),
         );

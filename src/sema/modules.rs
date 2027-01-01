@@ -75,12 +75,10 @@ pub struct ModNode {
 /// What one module can see.
 #[derive(Debug, Clone, Default)]
 pub struct ModScope {
-    /// Visible definitions: prelude < star imports < named imports < own definitions.
+    /// Visible definitions: prelude < named imports < own definitions.
     pub names: HashMap<String, usize>,
     /// Module namespaces: alias -> module.
     pub namespaces: HashMap<String, usize>,
-    /// Names two `from m import *` provide differently: an error where they are used.
-    pub ambiguous: HashMap<String, Vec<usize>>,
     pub std_imports: Vec<Vec<String>>,
 }
 
@@ -351,7 +349,6 @@ impl ModuleGraph {
             let scope = (|| -> Result<ModScope, SemaError> {
             let mut scope = ModScope::default();
             let mut direct: HashMap<String, usize> = HashMap::new();
-            let mut star: HashMap<String, Vec<usize>> = HashMap::new();
             let clash = |name: &str, span: Span| {
                 SemaError::import_error(
                     format!("'{}' is defined or imported more than once in this module", name),
@@ -399,14 +396,6 @@ impl ModuleGraph {
                                 direct.insert(bound, def);
                             }
                         }
-                        ImportBinding::Star => {
-                            for (name, &def) in &self.nodes[*dep].own {
-                                let list = star.entry(name.clone()).or_default();
-                                if !list.contains(&def) {
-                                    list.push(def);
-                                }
-                            }
-                        }
                     },
                 }
             }
@@ -416,20 +405,6 @@ impl ModuleGraph {
                     for (name, &def) in &self.nodes[prelude].own {
                         scope.names.insert(name.clone(), def);
                     }
-                }
-            }
-            for (name, defs) in star {
-                if node.own.contains_key(&name)
-                    || direct.contains_key(&name)
-                    || scope.namespaces.contains_key(&name)
-                {
-                    continue;
-                }
-                if defs.len() == 1 {
-                    scope.names.insert(name, defs[0]);
-                } else {
-                    scope.names.remove(&name);
-                    scope.ambiguous.insert(name, defs);
                 }
             }
             scope.names.extend(direct);

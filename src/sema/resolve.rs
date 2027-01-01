@@ -247,20 +247,12 @@ impl Resolver {
         self.scopes.globals.clear();
         self.scopes.global_compiled_names.clear();
         self.scopes.enum_variants.clear();
-        self.scopes.ambiguous.clear();
         for (name, &def) in &scope.names {
             let def = &graph.defs[def];
             self.scopes.globals.insert(name.clone(), def.span);
             self.scopes
                 .global_compiled_names
                 .insert(name.clone(), def.compiled.clone());
-        }
-        for (name, defs) in &scope.ambiguous {
-            let sources: Vec<String> = defs
-                .iter()
-                .map(|d| graph.nodes[graph.defs[*d].module].module.path.display().to_string())
-                .collect();
-            self.scopes.ambiguous.insert(name.clone(), sources);
         }
         for parts in &scope.std_imports {
             if let Some(symbols) = self.scopes.namespaces.get(&parts.join(".")).cloned() {
@@ -1234,7 +1226,7 @@ mod tests {
 
         let main_src = format!(
             r#"
-            from "{}" import double_it;
+            import (double_it:) from "{}";
             fn main() -> Int: {{
                 return double_it(21);
             }}
