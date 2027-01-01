@@ -336,11 +336,15 @@ impl ModuleGraph {
                     add_def(self, &mut own, DefKind::Protocol, &p.name, p.name.clone(), p.span, vec![])?;
                 }
                 Item::Stmt(Stmt::Const {
-                    name, init, span, ..
+                    name,
+                    init,
+                    span,
+                    is_static,
+                    ..
                 }) => {
                     // A literal constant is inlined where it is used, so it can be named by its
                     // module; any other one is a runtime global with a plain name.
-                    let compiled = if matches!(init, Expr::Literal(..)) {
+                    let compiled = if *is_static || matches!(init, Expr::Literal(..)) {
                         format!("{}.{}", module_path, name)
                     } else {
                         name.clone()

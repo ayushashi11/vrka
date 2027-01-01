@@ -235,6 +235,17 @@ names a namespace of the compiler.
     A value and an enum may share a name only across scopes (a local hiding a top-level
     enum); two top-level declarations of one name are still an error.
   * Field assignment `o.Red = 2` and `o.Red += 1` work (as does `a[i] += 1`).
+* `static`: a module-level object.
+  * `static Origin = (x: 0, y: 0)` or `static Pts = [1, 2, 3]`. The value may hold literals
+    (`-5` too), records, arrays, tuples and statics declared earlier in the module or in a
+    module it imports. Calls, operators and anything else are errors.
+  * Other modules read it as `geo.Origin.x`, or by name after `import (Origin:) from "geo"`.
+  * It is immutable: `Origin.x = 1`, `Origin.x += 1`, `Pts[0] = 1` and `geo.Origin.x = 1` are
+    compile errors. Each use builds its own copy of the value, so `let p = Origin` gives a
+    record that can be changed without affecting `Origin`.
+  * A plain `const` holding a record or array is an error when the module has `main`; use
+    `static`. (In a module without `main` the top-level statements are `main`'s body, where
+    any `const` is a local.)
 
 For an implementation of a protocol, the first type is the protocol and the
 type after `for` is the implementing type. For example:

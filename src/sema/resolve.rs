@@ -41,6 +41,8 @@ pub struct ResolvedProgram {
     pub structs: Vec<ResolvedStruct>,
     pub enums: Vec<ResolvedEnum>,
     pub top_level_consts: HashMap<String, LitVal>,
+    /// `static` objects by compiled name; each use site builds a fresh copy of the value.
+    pub statics: HashMap<String, Expr>,
     pub imported_modules: Vec<Module>,
     /// The entry module, with type names replaced by their canonical names.
     pub module: Module,
@@ -52,6 +54,7 @@ pub struct Resolver {
     pub var_resolutions: HashMap<Span, ResolvedVar>,
     pub completed_functions: Vec<ResolvedFunction>,
     pub top_level_consts: HashMap<String, LitVal>,
+    pub statics: HashMap<String, Expr>,
     pub loader: ModuleLoader,
     pub imported_modules: Vec<Module>,
     /// Import the prelude into every module (lowest priority). Off for bare `resolve`.
@@ -73,6 +76,7 @@ impl Resolver {
             var_resolutions: HashMap::new(),
             completed_functions: Vec::new(),
             top_level_consts: HashMap::new(),
+            statics: HashMap::new(),
             loader,
             imported_modules: Vec::new(),
             implicit_prelude: false,
@@ -125,12 +129,12 @@ impl Resolver {
                     .any(|i| matches!(i, Item::Decl(Decl::Fn(f)) if f.name == "main"));
             if !body_is_main {
                 for item in &current.items {
-                    if let Item::Stmt(Stmt::Const { name, init, span, .. }) = item {
+                    if let Item::Stmt(Stmt::Const { name, init, span, is_static: false, .. }) = item {
                         if !matches!(init, Expr::Literal(..)) {
                             return Err(in_file(SemaError::custom(
                                 format!(
                                     "The value of top-level const '{name}' must be a literal; \
-                                     build records and arrays inside a function"
+                                     declare a record or array with `static`, or build it inside a function"
                                 ),
                                 *span,
                             )));
@@ -156,6 +160,15 @@ impl Resolver {
                             )
                             .map_err(&in_file)?;
                         }
+                    }
+                    Item::Stmt(Stmt::Const {
+                        name,
+                        init,
+                        is_static: true,
+                        span,
+                        ..
+                    }) => {
+                        self.resolve_static(idx, name, init, *span).map_err(&in_file)?;
                     }
                     Item::Stmt(stmt) if idx == entry_idx => {
                         self.resolve_stmt(stmt)?;
@@ -255,6 +268,7 @@ impl Resolver {
             structs,
             enums,
             top_level_consts: std::mem::take(&mut self.top_level_consts),
+            statics: std::mem::take(&mut self.statics),
             imported_modules: std::mem::take(&mut self.imported_modules),
             module: entry_module,
         })
@@ -317,6 +331,76 @@ impl Resolver {
                 if let Some(def) = graph.def_of_own(idx, name) {
                     self.top_level_consts.insert(def.compiled.clone(), lit.clone());
                 }
+            }
+        }
+    }
+
+    /// A `static` is built from literals, records, arrays, tuples and earlier statics only, so
+    /// every use can build its own copy and nothing can change it.
+    fn resolve_static(
+        &mut self,
+        module: usize,
+        name: &str,
+        init: &Expr,
+        span: Span,
+    ) -> Result<(), SemaError> {
+        self.resolve_expr(init)?;
+        self.check_static_value(init, name)?;
+        let compiled = self
+            .graph
+            .as_ref()
+            .and_then(|g| g.def_of_own(module, name))
+            .map(|d| d.compiled.clone())
+            .ok_or_else(|| SemaError::custom(format!("static '{name}' has no definition"), span))?;
+        self.statics.insert(compiled, init.clone());
+        Ok(())
+    }
+
+    fn check_static_value(&self, expr: &Expr, name: &str) -> Result<(), SemaError> {
+        let bad = |e: &Expr| {
+            SemaError::custom(
+                format!(
+                    "The value of static '{name}' may only hold literals, records, arrays, \
+                     tuples and earlier statics"
+                ),
+                e.span(),
+            )
+        };
+        match expr {
+            Expr::Literal(..) => Ok(()),
+            Expr::Unary { operand: inner, .. } if matches!(**inner, Expr::Literal(..)) => Ok(()),
+            Expr::RecordLit(fields, _) => {
+                fields.iter().try_for_each(|(_, v)| self.check_static_value(v, name))
+            }
+            Expr::ArrayLit(items, _) | Expr::TupleLit(items, _) => {
+                items.iter().try_for_each(|v| self.check_static_value(v, name))
+            }
+            Expr::Ident(..) | Expr::FieldAccess { .. } if self.static_root(expr) => Ok(()),
+            other => Err(bad(other)),
+        }
+    }
+
+    /// Whether `expr` names a static, as `Origin` or `geo.Origin`.
+    fn static_root(&self, expr: &Expr) -> bool {
+        matches!(
+            self.var_resolutions.get(&expr.span()),
+            Some(ResolvedVar::Global { name, .. }) if self.statics.contains_key(name)
+        )
+    }
+
+    /// Assigning to `Origin.x`, `geo.Origin.x` or `Origin.a[0]` changes a static.
+    fn reject_static_target(&self, target: &Expr, assign_span: Span) -> Result<(), SemaError> {
+        let mut cur = target;
+        loop {
+            if self.static_root(cur) {
+                return Err(SemaError::custom(
+                    "A static cannot be assigned to; copy it into a variable first".to_string(),
+                    assign_span,
+                ));
+            }
+            match cur {
+                Expr::FieldAccess { base, .. } | Expr::Index { base, .. } => cur = base,
+                _ => return Ok(()),
             }
         }
     }
@@ -741,10 +825,14 @@ impl Resolver {
                 self.var_resolutions.insert(*span, resolved);
                 Ok(())
             }
-            Expr::FieldAccess { base, .. } => self.resolve_expr(base),
+            Expr::FieldAccess { .. } => {
+                self.resolve_expr(target)?;
+                self.reject_static_target(target, assign_span)
+            }
             Expr::Index { base, index, .. } => {
                 self.resolve_expr(base)?;
-                self.resolve_expr(index)
+                self.resolve_expr(index)?;
+                self.reject_static_target(base, assign_span)
             }
             other => Err(SemaError::invalid_assignment_target(
                 format!("{:?}", other),
