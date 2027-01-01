@@ -36,6 +36,9 @@ pub struct Parser<'a> {
     synth: usize,
     /// The error names of the enclosing `catch` arms: what `rethrow` returns.
     catch_errs: Vec<String>,
+    /// For each enclosing function body: whether it is `main`. Empty at the top level of a module.
+    fn_is_main: Vec<bool>,
+    in_impl: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -47,6 +50,8 @@ impl<'a> Parser<'a> {
             peeked: None,
             synth: 0,
             catch_errs: Vec::new(),
+            fn_is_main: Vec::new(),
+            in_impl: false,
         }
     }
 
@@ -182,7 +187,10 @@ impl<'a> Parser<'a> {
         }
         self.skip_terminators();
 
-        let body = self.parse_block()?;
+        self.fn_is_main.push(name == "main" && self.fn_is_main.is_empty() && !self.in_impl);
+        let body = self.parse_block();
+        self.fn_is_main.pop();
+        let body = body?;
         let span = fn_tok.span.merge(body.span);
 
         Ok(FnDef {
@@ -380,7 +388,10 @@ impl<'a> Parser<'a> {
             if self.check(&TokenKind::RBrace) {
                 break;
             }
-            methods.push(self.parse_fn_def()?);
+            self.in_impl = true;
+            let method = self.parse_fn_def();
+            self.in_impl = false;
+            methods.push(method?);
             self.skip_terminators();
         }
         let rbrace = self.expect(&TokenKind::RBrace)?;
@@ -789,8 +800,27 @@ impl<'a> Parser<'a> {
         Expr::Ident(name.to_string(), self.synth_span(base))
     }
 
-    /// `return :err(name)`, as an expression.
+    /// `return :err(name)`, as an expression. In `main` (and at the top level of a module) there is
+    /// nobody to return the error to: `__fail` ends the process with it instead.
     fn err_return(&mut self, name: &str, base: Span) -> Expr {
+        if self.fn_is_main.last().copied().unwrap_or(true) {
+            let (callee_span, call_span, block_span) =
+                (self.synth_span(base), self.synth_span(base), self.synth_span(base));
+            let error = self.synth_ident(name, base);
+            let fail = Expr::Call {
+                callee: Box::new(Expr::Ident("__fail".to_string(), callee_span)),
+                args: vec![error],
+                span: call_span,
+            };
+            return Expr::Block(Block {
+                stmts: vec![
+                    Stmt::Expr(fail),
+                    Stmt::Return { val: None, span: block_span },
+                ],
+                tail_expr: None,
+                span: block_span,
+            });
+        }
         let (atom_span, call_span, block_span) =
             (self.synth_span(base), self.synth_span(base), self.synth_span(base));
         let arg = self.synth_ident(name, base);
@@ -1282,7 +1312,10 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 self.skip_terminators();
-                let body = self.parse_block()?;
+                self.fn_is_main.push(false);
+                let body = self.parse_block();
+                self.fn_is_main.pop();
+                let body = body?;
                 let span = kw.span.merge(body.span);
                 Ok(Expr::Lambda {
                     params,

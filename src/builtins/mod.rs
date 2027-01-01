@@ -52,6 +52,14 @@ impl Builtins {
             doc: "Prints arguments formatted with spaces without trailing newline to stdout",
         });
 
+        self.register(BuiltinFn {
+            name: "__fail",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Ends the process with an error: `__fail(error)`. try and rethrow use it in main",
+        });
+
         // ── System & Time ────────────────────────────────────────────────────
         self.register(BuiltinFn {
             name: "time",

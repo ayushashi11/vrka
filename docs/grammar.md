@@ -128,8 +128,15 @@ let n = catch text.to_int():
 ```
 
 The arms of a `catch` must cover every case of the error type, or the type check
-refuses the program; a `_` or binding arm covers all of them. `rethrow` is only
-allowed in the arms of a `catch`. `try`, `catch` and `rethrow` are keywords.
+refuses the program; a `_` or binding arm covers all of them, including one whose
+body is `rethrow` (`:empty => 7` and `_ => rethrow`). `rethrow` is only allowed in
+the arms of a `catch`. `try`, `catch` and `rethrow` are keywords.
+
+In `main`, and in statements at the top level of a module, there is no caller to
+return the error to: an error that reaches the top through `try` or `rethrow` ends
+the process, as `Process 0 error: in 'main': <error text>`. `main` keeps whatever
+return type it declares; `try` and `rethrow` in it do not need a `Result`. In any
+other function, and in a lambda, they return the error as before.
 
 The prelude also defines `Option[T]` with `:some(T)` and `:none` variants. Its
 methods include `is_some`, `is_none`, `unwrap_or`, `map`, `and_then`, and
