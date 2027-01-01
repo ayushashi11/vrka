@@ -6,6 +6,9 @@ pub struct Span {
     pub end: usize,
     pub line: usize,
     pub col: usize,
+    /// Identifies the parsed source file, so spans of different modules never collide when used
+    /// as keys (0 for sources that were not parsed through `parse_with_path`).
+    pub file: u32,
 }
 
 impl Span {
@@ -15,7 +18,13 @@ impl Span {
             end,
             line,
             col,
+            file: 0,
         }
+    }
+
+    pub fn with_file(mut self, file: u32) -> Self {
+        self.file = file;
+        self
     }
 
     pub fn merge(self, other: Span) -> Self {
@@ -28,6 +37,7 @@ impl Span {
             } else {
                 other.col
             },
+            file: if self.file != 0 { self.file } else { other.file },
         }
     }
 }

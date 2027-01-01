@@ -54,6 +54,13 @@ pub enum SemaError {
         col: usize,
     },
 
+    /// An error in an imported module: `source` locates it inside `file`.
+    #[error("{source} in {file}")]
+    InFile {
+        file: String,
+        source: Box<SemaError>,
+    },
+
     #[error("Semantic error: {message} at line {line}:{col}")]
     Custom {
         message: String,
@@ -63,6 +70,17 @@ pub enum SemaError {
 }
 
 impl SemaError {
+    /// Say in which file the error happened. An error of the entry module stays as it is.
+    pub fn in_file(self, file: impl Into<String>) -> Self {
+        match self {
+            SemaError::InFile { .. } => self,
+            other => SemaError::InFile {
+                file: file.into(),
+                source: Box::new(other),
+            },
+        }
+    }
+
     pub fn undefined(name: impl Into<String>, span: Span) -> Self {
         Self::UndefinedVariable {
             name: name.into(),
@@ -142,6 +160,7 @@ impl SemaError {
 
     pub fn line(&self) -> usize {
         match self {
+            SemaError::InFile { source, .. } => source.line(),
             SemaError::UndefinedVariable { line, .. }
             | SemaError::DuplicateDeclaration { line, .. }
             | SemaError::CannotAssignToConstant { line, .. }
@@ -157,6 +176,7 @@ impl SemaError {
 
     pub fn col(&self) -> usize {
         match self {
+            SemaError::InFile { source, .. } => source.col(),
             SemaError::UndefinedVariable { col, .. }
             | SemaError::DuplicateDeclaration { col, .. }
             | SemaError::CannotAssignToConstant { col, .. }

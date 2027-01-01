@@ -120,6 +120,8 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_item(&mut self) -> Result<Item, ParseError> {
+        let from_import = self.check_contextual("from")
+            && matches!(self.peek().kind, TokenKind::String(_) | TokenKind::Ident(_));
         match &self.current.kind {
             TokenKind::Fn => {
                 let decl = self.parse_fn_def()?;
@@ -143,6 +145,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Import => {
                 let decl = self.parse_import_decl()?;
+                Ok(Item::Decl(Decl::Import(decl)))
+            }
+            // `from` is not a keyword: it starts an import only before a module name.
+            TokenKind::Ident(word) if word == "from" && from_import => {
+                let decl = self.parse_from_import_decl()?;
                 Ok(Item::Decl(Decl::Import(decl)))
             }
             _ => {
@@ -387,44 +394,105 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub fn parse_import_decl(&mut self) -> Result<ImportDef, ParseError> {
-        let start_tok = self.expect(&TokenKind::Import)?;
-        let mut end_span;
-        let target = match &self.current.kind {
+    /// The module named after `import` / `from`: a string, or a dotted name.
+    fn parse_import_target(&mut self) -> Result<(ImportTarget, Span), ParseError> {
+        match &self.current.kind {
             TokenKind::String(s) => {
                 let path = s.clone();
-                end_span = self.current.span;
+                let end_span = self.current.span;
                 self.advance();
-                ImportTarget::Path(path)
+                Ok((ImportTarget::Path(path), end_span))
             }
             TokenKind::Ident(_) => {
-                end_span = self.current.span;
+                let mut end_span = self.current.span;
                 let mut parts = vec![self.parse_ident_name()?];
                 while self.match_token(&TokenKind::Dot) {
                     end_span = self.current.span;
                     parts.push(self.parse_ident_name()?);
                 }
                 if parts.len() == 1 {
-                    ImportTarget::Ident(parts.pop().unwrap())
+                    Ok((ImportTarget::Ident(parts.pop().unwrap()), end_span))
                 } else {
-                    ImportTarget::Dotted(parts)
+                    Ok((ImportTarget::Dotted(parts), end_span))
                 }
             }
-            other => {
-                return Err(ParseError {
-                    message: format!(
-                        "Expected module path or string after 'import', found '{}'",
-                        other
-                    ),
-                    span: self.current.span,
+            other => Err(ParseError {
+                message: format!(
+                    "Expected module path or string after 'import', found '{}'",
+                    other
+                ),
+                span: self.current.span,
+            }),
+        }
+    }
+
+    fn check_contextual(&self, word: &str) -> bool {
+        matches!(&self.current.kind, TokenKind::Ident(name) if name == word)
+    }
+
+    /// `import m`, `import m as alias`
+    pub fn parse_import_decl(&mut self) -> Result<ImportDef, ParseError> {
+        let start_tok = self.expect(&TokenKind::Import)?;
+        let (target, mut end_span) = self.parse_import_target()?;
+        let mut alias = None;
+        if self.check_contextual("as") {
+            self.advance();
+            end_span = self.current.span;
+            alias = Some(self.parse_ident_name()?);
+        }
+        let span = start_tok.span.merge(end_span);
+        if self.check(&TokenKind::Semicolon) {
+            self.advance();
+        }
+        Ok(ImportDef {
+            target,
+            binding: ImportBinding::Namespace { alias },
+            span,
+        })
+    }
+
+    /// `from m import a, b as c` or `from m import *`
+    pub fn parse_from_import_decl(&mut self) -> Result<ImportDef, ParseError> {
+        let start_tok = self.advance(); // `from`
+        let (target, _) = self.parse_import_target()?;
+        self.expect(&TokenKind::Import)?;
+        let mut end_span;
+        let binding = if self.check(&TokenKind::Star) {
+            end_span = self.current.span;
+            self.advance();
+            ImportBinding::Star
+        } else {
+            let mut names = Vec::new();
+            loop {
+                let name_span = self.current.span;
+                let name = self.parse_ident_name()?;
+                end_span = name_span;
+                let mut alias = None;
+                if self.check_contextual("as") {
+                    self.advance();
+                    end_span = self.current.span;
+                    alias = Some(self.parse_ident_name()?);
+                }
+                names.push(ImportName {
+                    name,
+                    alias,
+                    span: name_span.merge(end_span),
                 });
+                if !self.match_token(&TokenKind::Comma) {
+                    break;
+                }
             }
+            ImportBinding::Names(names)
         };
         let span = start_tok.span.merge(end_span);
         if self.check(&TokenKind::Semicolon) {
             self.advance();
         }
-        Ok(ImportDef { target, span })
+        Ok(ImportDef {
+            target,
+            binding,
+            span,
+        })
     }
 
     // ── Statements ──────────────────────────────────────────────────────────
@@ -1443,6 +1511,16 @@ impl<'a> Parser<'a> {
                 let tok = self.advance();
                 let mut args = Vec::new();
                 let mut span = tok.span;
+                // `module.Type`
+                let mut type_name = type_name;
+                while self.check(&TokenKind::Dot)
+                    && matches!(self.peek().kind, TokenKind::Ident(_))
+                {
+                    self.advance();
+                    span = span.merge(self.current.span);
+                    type_name.push('.');
+                    type_name.push_str(&self.parse_ident_name()?);
+                }
 
                 // `shared Point`: a struct that processes share.
                 if type_name == "shared" && matches!(self.current.kind, TokenKind::Ident(_)) {

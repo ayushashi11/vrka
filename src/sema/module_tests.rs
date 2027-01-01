@@ -1,0 +1,297 @@
+//! Regression tests for modules: one scope per module, namespaces, canonical type names.
+
+use crate::compile_with_path;
+use std::path::PathBuf;
+use vmm::lang::types::Value;
+
+/// Write `files` (relative path, source) into a fresh directory and compile `main.mesh` in it.
+fn project(files: &[(&str, &str)]) -> (PathBuf, Result<vmm::bytecode::instruction::Bytecode, String>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "mesh_modules_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    for (name, source) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+    }
+    let main = dir.join("main.mesh");
+    let source = std::fs::read_to_string(&main).unwrap();
+    let result = compile_with_path(&source, Some(&main)).map_err(|e| e.to_string());
+    (dir, result)
+}
+
+fn run_project(files: &[(&str, &str)]) -> Value {
+    let (dir, result) = project(files);
+    let bytecode = result.unwrap_or_else(|e| panic!("does not compile: {}", e));
+    let mut vm = vmm::vm::IonVM::new(bytecode).expect("vm init");
+    vm.run().expect("vm run");
+    let value = vm.entrypoint_return().expect("main returns a value");
+    let _ = std::fs::remove_dir_all(&dir);
+    value
+}
+
+fn compile_error(files: &[(&str, &str)]) -> String {
+    let (dir, result) = project(files);
+    let _ = std::fs::remove_dir_all(&dir);
+    match result {
+        Ok(_) => panic!("expected a compile error"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn same_function_name_in_two_modules_is_reached_through_namespaces() {
+    let value = run_project(&[
+        ("a.mesh", "fn helper() -> Int:\n    return 1\n"),
+        ("b.mesh", "fn helper() -> Int:\n    return 2\n"),
+        (
+            "main.mesh",
+            "import \"a\"\nimport \"b\"\nfn main() -> Int:\n    return a.helper() * 10 + b.helper()\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(12));
+}
+
+#[test]
+fn module_internal_calls_use_the_own_module() {
+    let value = run_project(&[
+        ("a2.mesh", "fn helper() -> Int:\n    return 1\nfn use_a() -> Int:\n    return helper()\n"),
+        ("b2.mesh", "fn helper() -> Int:\n    return 2\nfn use_b() -> Int:\n    return helper()\n"),
+        (
+            "main.mesh",
+            "from a2 import use_a\nfrom b2 import use_b\nfn main() -> Int:\n    return use_a() * 10 + use_b()\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(12));
+}
+
+#[test]
+fn private_helper_of_a_module_does_not_clash_with_main() {
+    let value = run_project(&[
+        ("m.mesh", "fn helper() -> Int:\n    return 100\nfn pub_fn() -> Int:\n    return helper()\n"),
+        (
+            "main.mesh",
+            "fn helper() -> Int:\n    return 1\nimport \"m\"\nfn main() -> Int:\n    return m.pub_fn() + helper()\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(101));
+}
+
+#[test]
+fn same_struct_name_in_two_modules() {
+    let value = run_project(&[
+        ("s1.mesh", "struct P:\n    x: Int\n"),
+        ("s2.mesh", "struct P:\n    y: Int\n    z: Int\n"),
+        (
+            "main.mesh",
+            "import \"s1\"\nimport \"s2\"\nfn main() -> Int:\n    let p = s1.P(7)\n    let q = s2.P(3, 4)\n    return p.x + q.z * 10\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(47));
+}
+
+const COLOR: &str = "enum Color:\n    Red\n    Green\nimpl Color:\n    fn who() -> Int:\n        return 1\n";
+const SHADE: &str = "enum Shade:\n    Red\n    Blue\nimpl Shade:\n    fn who() -> Int:\n        return 2\n";
+
+#[test]
+fn shared_variant_names_dispatch_to_their_enum() {
+    let value = run_project(&[
+        ("a.mesh", COLOR),
+        ("b.mesh", SHADE),
+        (
+            "main.mesh",
+            "import \"a\"\nimport \"b\"\nfn main() -> Int:\n    let c = a.Color.Red\n    let s = b.Shade.Red\n    return c.who() * 10 + s.who()\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(12));
+}
+
+#[test]
+fn shared_variant_names_match_in_arms() {
+    let value = run_project(&[
+        ("a.mesh", COLOR),
+        ("b.mesh", SHADE),
+        (
+            "main.mesh",
+            "from a import Color\nfrom b import Shade\nfn color(c: Color) -> Int:\n    return match c:\n        :Red => 5\n        :Green => 6\nfn shade(s: Shade) -> Int:\n    return match s:\n        :Red => 7\n        :Blue => 8\nfn main() -> Int:\n    return color(Color.Green) * 100 + shade(Shade.Red)\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(607));
+}
+
+#[test]
+fn user_enum_result_does_not_break_the_prelude() {
+    let value = run_project(&[
+        ("mod_result.mesh", "enum Result:\n    Good\n    Bad\n"),
+        (
+            "main.mesh",
+            "from mod_result import Result\nfn main() -> Int:\n    let r = :ok(5)\n    let own = Result.Good\n    return r.unwrap_or(0)\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(5));
+
+    let value = run_project(&[(
+        "main.mesh",
+        "enum Result:\n    Good\n    Bad\nfn main() -> Int:\n    let r = :ok(6)\n    return r.unwrap_or(0)\n",
+    )]);
+    assert_eq!(value, Value::Int(6));
+}
+
+#[test]
+fn user_function_named_like_a_builtin_shadows_it() {
+    let value = run_project(&[(
+        "main.mesh",
+        "fn println(x: Int) -> Int:\n    return 99\nfn main() -> Int:\n    return println(1)\n",
+    )]);
+    assert_eq!(value, Value::Int(99));
+}
+
+#[test]
+fn diamond_imports_load_the_shared_module_once() {
+    let value = run_project(&[
+        ("c.mesh", "fn shared() -> Int:\n    return 7\n"),
+        ("a.mesh", "import \"c\"\nfn fa() -> Int:\n    return c.shared() + 1\n"),
+        ("b.mesh", "import \"c\"\nfn fb() -> Int:\n    return c.shared() + 2\n"),
+        (
+            "main.mesh",
+            "import \"a\"\nimport \"b\"\nimport \"c\"\nfn main() -> Int:\n    return a.fa() * 100 + b.fb() * 10 + c.shared()\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(800 + 90 + 7));
+}
+
+#[test]
+fn import_cycle_reports_the_chain() {
+    let error = compile_error(&[
+        ("cy1.mesh", "import \"cy2\"\nfn f1() -> Int:\n    return 1\n"),
+        ("cy2.mesh", "import \"cy1\"\nfn f2() -> Int:\n    return 2\n"),
+        ("main.mesh", "import \"cy1\"\nfn main() -> Int:\n    return 0\n"),
+    ]);
+    assert!(error.contains("Circular import"), "{error}");
+    let chain = error.split("Circular import:").nth(1).unwrap();
+    let steps: Vec<&str> = chain.split("->").collect();
+    assert_eq!(steps.len(), 3, "{error}");
+    assert!(steps[0].contains("cy1.mesh") && steps[1].contains("cy2.mesh"), "{error}");
+    assert!(steps[2].contains("cy1.mesh"), "{error}");
+}
+
+#[test]
+fn import_of_the_entry_module_is_a_cycle() {
+    let error = compile_error(&[
+        ("other.mesh", "import \"main\"\nfn o() -> Int:\n    return 1\n"),
+        ("main.mesh", "import \"other\"\nfn main() -> Int:\n    return 0\n"),
+    ]);
+    assert!(error.contains("Circular import"), "{error}");
+}
+
+#[test]
+fn imports_are_relative_to_the_importing_file() {
+    let value = run_project(&[
+        ("sub/x.mesh", "import \"y\"\nfn fx() -> Int:\n    return y.fy() + 1\n"),
+        ("sub/y.mesh", "fn fy() -> Int:\n    return 9\n"),
+        ("main.mesh", "import \"sub/x\"\nfn main() -> Int:\n    return x.fx()\n"),
+    ]);
+    assert_eq!(value, Value::Int(10));
+}
+
+#[test]
+fn imports_are_not_visible_to_importers() {
+    let files = |main: &'static str| {
+        vec![
+            ("c.mesh", "fn shared() -> Int:\n    return 7\n"),
+            ("a.mesh", "import \"c\"\nfn fa() -> Int:\n    return c.shared()\n"),
+            ("main.mesh", main),
+        ]
+    };
+    let error = compile_error(&files("import \"a\"\nfn main() -> Int:\n    return shared()\n"));
+    assert!(error.contains("shared"), "{error}");
+    let error = compile_error(&files("import \"a\"\nfn main() -> Int:\n    return c.shared()\n"));
+    assert!(error.contains("c.shared") || error.contains("'c'"), "{error}");
+}
+
+#[test]
+fn dotted_file_import_binds_the_last_name() {
+    let foo = ("foo/bar.mesh", "fn barfn() -> Int:\n    return 5\nstruct Thing:\n    n: Int\n");
+    let value = run_project(&[
+        foo,
+        (
+            "main.mesh",
+            "import foo.bar\nfn take(t: bar.Thing) -> Int:\n    return t.n\nfn main() -> Int:\n    return bar.barfn() + take(bar.Thing(3))\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(8));
+    let value = run_project(&[
+        foo,
+        (
+            "main.mesh",
+            "import foo.bar as b\nfrom foo.bar import barfn as f\nfn main() -> Int:\n    return b.barfn() * 10 + f()\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(55));
+}
+
+#[test]
+fn std_namespaces_still_work() {
+    let value = run_project(&[(
+        "main.mesh",
+        "import std.io\nfn main() -> Int:\n    io.println(\"hi\")\n    std.io.println(\"hi\")\n    return 3\n",
+    )]);
+    assert_eq!(value, Value::Int(3));
+}
+
+#[test]
+fn duplicate_names_are_errors() {
+    let a = ("a.mesh", "fn f() -> Int:\n    return 1\n");
+    let b = ("b.mesh", "fn f() -> Int:\n    return 2\n");
+    let error = compile_error(&[
+        a,
+        b,
+        ("main.mesh", "from a import f\nfrom b import f\nfn main() -> Int:\n    return f()\n"),
+    ]);
+    assert!(error.contains("'f'"), "{error}");
+    let error = compile_error(&[
+        a,
+        ("main.mesh", "from a import f\nfn f() -> Int:\n    return 3\nfn main() -> Int:\n    return f()\n"),
+    ]);
+    assert!(error.contains("'f'"), "{error}");
+    let error = compile_error(&[
+        a,
+        ("main.mesh", "import \"a\"\nfn a() -> Int:\n    return 3\nfn main() -> Int:\n    return 0\n"),
+    ]);
+    assert!(error.contains("'a'"), "{error}");
+}
+
+#[test]
+fn star_import_clash_is_an_error_where_it_is_used() {
+    let a = ("a.mesh", "fn f() -> Int:\n    return 1\nfn only_a() -> Int:\n    return 5\n");
+    let b = ("b.mesh", "fn f() -> Int:\n    return 2\n");
+    let value = run_project(&[
+        a,
+        b,
+        ("main.mesh", "from a import *\nfrom b import *\nfn main() -> Int:\n    return only_a()\n"),
+    ]);
+    assert_eq!(value, Value::Int(5));
+    let error = compile_error(&[
+        a,
+        b,
+        ("main.mesh", "from a import *\nfrom b import *\nfn main() -> Int:\n    return f()\n"),
+    ]);
+    assert!(error.contains("ambiguous"), "{error}");
+}
+
+#[test]
+fn constants_of_different_modules_do_not_clash() {
+    let value = run_project(&[
+        ("k1.mesh", "const LIMIT = 1\nfn get() -> Int:\n    return LIMIT\n"),
+        ("k2.mesh", "const LIMIT = 2\nfn get() -> Int:\n    return LIMIT\n"),
+        (
+            "main.mesh",
+            "import \"k1\"\nimport \"k2\"\nfn main() -> Int:\n    return k1.get() * 10 + k2.get() + k1.LIMIT * 100\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(112));
+}

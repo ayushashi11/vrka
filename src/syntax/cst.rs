@@ -372,9 +372,29 @@ pub enum ImportTarget {
     Ident(String),
 }
 
+/// One name of `from m import a, b as c`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportName {
+    pub name: String,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+/// What an import puts into the importing module's scope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportBinding {
+    /// `import m` / `import m as alias`: one name for the whole module (`m.f()`, `m.Type`).
+    Namespace { alias: Option<String> },
+    /// `from m import a, b as c`: individual definitions.
+    Names(Vec<ImportName>),
+    /// `from m import *`: every definition; a clash is an error where the name is used.
+    Star,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDef {
     pub target: ImportTarget,
+    pub binding: ImportBinding,
     pub span: Span,
 }
 

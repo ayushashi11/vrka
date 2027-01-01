@@ -1,13 +1,11 @@
 use crate::syntax::cst::Module;
 use crate::syntax::parse_with_path;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct ModuleLoader {
     search_paths: Vec<PathBuf>,
-    pub visited: HashSet<PathBuf>,
 }
 
 impl ModuleLoader {
@@ -32,10 +30,24 @@ impl ModuleLoader {
             search_paths.push(cwd);
         }
 
-        Self {
-            search_paths,
-            visited: HashSet::new(),
+        Self { search_paths }
+    }
+
+    /// Resolve an import written in `importer`: the importing file's own directory comes first,
+    /// then the loader's search paths (the entry file's directory, `MESH_PATH`, the cwd).
+    pub fn resolve_path_from(&self, importer: &Path, target: &str) -> Option<PathBuf> {
+        if target != "__ionvm.prelude" {
+            let dir = importer
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .and_then(|dir| fs::canonicalize(dir).ok());
+            if let Some(dir) = dir {
+                if let Some(found) = Self::probe(&dir, target) {
+                    return Some(found);
+                }
+            }
         }
+        self.resolve_path(target)
     }
 
     /// Resolve module identifier or path string to a canonical file path
@@ -49,47 +61,42 @@ impl ModuleLoader {
         }
 
         for base in &self.search_paths {
-            // 1. Direct join: base / target
-            let candidate = base.join(target);
-            if candidate.is_file() {
-                return fs::canonicalize(&candidate).ok();
-            }
-
-            // 2. Try candidate.mesh
-            let candidate_mesh = base.join(format!("{}.mesh", target));
-            if candidate_mesh.is_file() {
-                return fs::canonicalize(&candidate_mesh).ok();
-            }
-
-            // 3. Try candidate.ion
-            let candidate_ion = base.join(format!("{}.ion", target));
-            if candidate_ion.is_file() {
-                return fs::canonicalize(&candidate_ion).ok();
-            }
-
-            // 4. Try candidate/mod.mesh
-            let mod_mesh = candidate.join("mod.mesh");
-            if mod_mesh.is_file() {
-                return fs::canonicalize(&mod_mesh).ok();
-            }
-
-            // 5. Try candidate/mod.ion
-            let mod_ion = candidate.join("mod.ion");
-            if mod_ion.is_file() {
-                return fs::canonicalize(&mod_ion).ok();
+            if let Some(found) = Self::probe(base, target) {
+                return Some(found);
             }
         }
 
         None
     }
 
+    /// Look for `target` below `base`: the exact path, `.mesh`, `.ion`, `mod.mesh`, `mod.ion`.
+    fn probe(base: &Path, target: &str) -> Option<PathBuf> {
+        let candidate = base.join(target);
+        if candidate.is_file() {
+            return fs::canonicalize(&candidate).ok();
+        }
+        let candidate_mesh = base.join(format!("{}.mesh", target));
+        if candidate_mesh.is_file() {
+            return fs::canonicalize(&candidate_mesh).ok();
+        }
+        let candidate_ion = base.join(format!("{}.ion", target));
+        if candidate_ion.is_file() {
+            return fs::canonicalize(&candidate_ion).ok();
+        }
+        let mod_mesh = candidate.join("mod.mesh");
+        if mod_mesh.is_file() {
+            return fs::canonicalize(&mod_mesh).ok();
+        }
+        let mod_ion = candidate.join("mod.ion");
+        if mod_ion.is_file() {
+            return fs::canonicalize(&mod_ion).ok();
+        }
+        None
+    }
+
     /// Load and parse a module from resolved path
-    pub fn load_file(&mut self, path: &Path) -> Result<(Module, PathBuf), String> {
+    pub fn load_file(&self, path: &Path) -> Result<(Module, PathBuf), String> {
         if path == Path::new("__ionvm.prelude") {
-            if self.visited.contains(path) {
-                return Err("Circular import detected for '__ionvm.prelude'".to_string());
-            }
-            self.visited.insert(path.to_path_buf());
             let module = parse_with_path(crate::PRELUDE_SOURCE, PathBuf::from("__ionvm.prelude"))
                 .map_err(|e| format!("Parse error in prelude: {}", e))?;
             return Ok((module, PathBuf::from("__ionvm.prelude")));
@@ -97,14 +104,6 @@ impl ModuleLoader {
 
         let canonical = fs::canonicalize(path)
             .map_err(|e| format!("Cannot find path '{}': {}", path.display(), e))?;
-        if self.visited.contains(&canonical) {
-            return Err(format!(
-                "Circular import detected for '{}'",
-                canonical.display()
-            ));
-        }
-        self.visited.insert(canonical.clone());
-
         let source = fs::read_to_string(&canonical)
             .map_err(|e| format!("Failed to read '{}': {}", canonical.display(), e))?;
         let module = parse_with_path(&source, canonical.clone())

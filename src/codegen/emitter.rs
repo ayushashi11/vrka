@@ -87,15 +87,24 @@ impl CodeEmitter {
                 )
             })
             .collect();
-        emitter.enum_variants = program
-            .enums
-            .iter()
-            .flat_map(|enum_def| {
-                enum_def
-                    .variants
-                    .iter()
-                    .map(|variant| (variant.name.clone(), enum_def.compiled_name.clone()))
-            })
+        // A pattern checks the enum of its variant only when one enum has the variant; where
+        // several enums share a variant name the arm matches on the variant alone.
+        let mut variant_enums: HashMap<String, Option<String>> = HashMap::new();
+        for enum_def in &program.enums {
+            for variant in &enum_def.variants {
+                variant_enums
+                    .entry(variant.name.clone())
+                    .and_modify(|known| {
+                        if known.as_deref() != Some(enum_def.compiled_name.as_str()) {
+                            *known = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(enum_def.compiled_name.clone()));
+            }
+        }
+        emitter.enum_variants = variant_enums
+            .into_iter()
+            .filter_map(|(variant, enum_name)| Some((variant, enum_name?)))
             .collect();
         for struct_def in &program.structs {
             emitter

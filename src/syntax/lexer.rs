@@ -23,9 +23,16 @@ pub struct Lexer<'a> {
     col: usize,
     mode_stack: Vec<LexMode>,
     pos_map: Vec<super::layout::PosEntry>,
+    file: u32,
 }
 
 impl<'a> Lexer<'a> {
+    /// Stamp every produced span with a source file id.
+    pub fn with_file(mut self, file: u32) -> Self {
+        self.file = file;
+        self
+    }
+
     pub fn new(src: &'a str) -> Self {
         Self {
             src,
@@ -34,6 +41,7 @@ impl<'a> Lexer<'a> {
             col: 1,
             mode_stack: vec![LexMode::Normal],
             pos_map: Vec::new(),
+            file: 0,
         }
     }
 
@@ -160,7 +168,7 @@ impl<'a> Lexer<'a> {
         if self.is_eof() {
             return Token::new(
                 TokenKind::Eof,
-                Span::new(start_pos, start_pos, start_line, start_col),
+                Span::new(start_pos, start_pos, start_line, start_col).with_file(self.file),
                 "",
             );
         }
@@ -170,7 +178,7 @@ impl<'a> Lexer<'a> {
         // Newline token in Normal or Expr modes
         if rem.starts_with('\n') {
             self.advance_char();
-            let span = Span::new(start_pos, self.pos, start_line, start_col);
+            let span = Span::new(start_pos, self.pos, start_line, start_col).with_file(self.file);
             return Token::new(TokenKind::Newline, span, "\n");
         }
 
@@ -196,7 +204,7 @@ impl<'a> Lexer<'a> {
             for _ in 0..len {
                 self.advance_char();
             }
-            let span = Span::new(start_pos, self.pos, start_line, start_col);
+            let span = Span::new(start_pos, self.pos, start_line, start_col).with_file(self.file);
             return Token::new(k, span, &self.src[start_pos..self.pos]);
         }
 
@@ -236,7 +244,7 @@ impl<'a> Lexer<'a> {
 
         if let Some(k) = single_kind {
             self.advance_char();
-            let span = Span::new(start_pos, self.pos, start_line, start_col);
+            let span = Span::new(start_pos, self.pos, start_line, start_col).with_file(self.file);
             return Token::new(k, span, &self.src[start_pos..self.pos]);
         }
 
@@ -252,7 +260,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             let atom_name = self.src[atom_start..self.pos].to_string();
-            let span = Span::new(start_pos, self.pos, start_line, start_col);
+            let span = Span::new(start_pos, self.pos, start_line, start_col).with_file(self.file);
             return Token::new(
                 TokenKind::Atom(atom_name),
                 span,
@@ -287,7 +295,7 @@ impl<'a> Lexer<'a> {
                     self.advance_char();
                 }
             }
-            let span = Span::new(start_pos, self.pos, start_line, start_col);
+            let span = Span::new(start_pos, self.pos, start_line, start_col).with_file(self.file);
             return Token::new(TokenKind::String(s), span, &self.src[start_pos..self.pos]);
         }
 
@@ -321,7 +329,7 @@ impl<'a> Lexer<'a> {
 
             let text = &self.src[start_pos..self.pos];
             let clean: String = text.chars().filter(|c| *c != '_').collect();
-            let span = Span::new(start_pos, self.pos, start_line, start_col);
+            let span = Span::new(start_pos, self.pos, start_line, start_col).with_file(self.file);
 
             if is_float {
                 let val: f64 = clean.parse().unwrap_or(0.0);
@@ -374,13 +382,13 @@ impl<'a> Lexer<'a> {
                 other => TokenKind::Ident(other.to_string()),
             };
 
-            let span = Span::new(start_pos, self.pos, start_line, start_col);
+            let span = Span::new(start_pos, self.pos, start_line, start_col).with_file(self.file);
             return Token::new(kind, span, text);
         }
 
         // Unknown character fallback
         self.advance_char();
-        let span = Span::new(start_pos, self.pos, start_line, start_col);
+        let span = Span::new(start_pos, self.pos, start_line, start_col).with_file(self.file);
         Token::new(TokenKind::Eof, span, &self.src[start_pos..self.pos])
     }
 }
