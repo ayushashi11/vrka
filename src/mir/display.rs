@@ -102,6 +102,15 @@ impl fmt::Display for SsaOp {
             }
             SsaOp::Send { receiver, message } => write!(f, "send {}, {}", receiver, message),
             SsaOp::Receive => write!(f, "receive"),
+            SsaOp::RecvStart => write!(f, "recv_start"),
+            SsaOp::RecvHas => write!(f, "recv_has"),
+            SsaOp::RecvPeek => write!(f, "recv_peek"),
+            SsaOp::RecvNext => write!(f, "recv_next"),
+            SsaOp::RecvTake => write!(f, "recv_take"),
+            SsaOp::RecvWait(after) => match after {
+                Some(after) => write!(f, "recv_wait {}", after),
+                None => write!(f, "recv_wait"),
+            },
             SsaOp::This => write!(f, "this"),
             SsaOp::GlobalRef(name) => write!(f, "global @{}", name),
             SsaOp::QualifiedGlobal(path) => write!(f, "global @{}", path.join(".")),

@@ -1987,6 +1987,25 @@ impl CodeEmitter {
                     vec![OperandType::Register(dst)],
                 ));
             }
+            SsaOp::RecvStart => instructions.push(Instruction::new(Opcode::RecvStart, vec![])),
+            SsaOp::RecvNext => instructions.push(Instruction::new(Opcode::RecvNext, vec![])),
+            SsaOp::RecvTake => instructions.push(Instruction::new(Opcode::RecvTake, vec![])),
+            SsaOp::RecvHas | SsaOp::RecvPeek => {
+                let dst = dst_reg.expect("recv_has and recv_peek require dst");
+                let opcode = if matches!(inst.op, SsaOp::RecvHas) { Opcode::RecvHas } else { Opcode::RecvPeek };
+                instructions.push(Instruction::new(opcode, vec![OperandType::Register(dst)]));
+            }
+            SsaOp::RecvWait(after) => {
+                let dst = dst_reg.expect("recv_wait requires dst");
+                let after = match after {
+                    Some(after) => match const_values.get(after) {
+                        Some(lit) => OperandType::Constant(lit_to_value(lit)),
+                        None => OperandType::Register(regalloc.get(*after)),
+                    },
+                    None => OperandType::Constant(Value::Nil),
+                };
+                instructions.push(Instruction::new(Opcode::RecvWait, vec![after, OperandType::Register(dst)]));
+            }
             SsaOp::This => {
                 let dst = dst_reg.expect("this requires dst");
                 instructions.push(Instruction::new(

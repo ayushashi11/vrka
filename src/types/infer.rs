@@ -919,10 +919,12 @@ impl TypeInferrer {
                     let cond_ty = self.val_types[cond].clone();
                     self.env.unify(&cond_ty, &Type::Bool)?;
                 }
-                SsaTerminator::Match { target, arms, .. } => {
+                SsaTerminator::Match { target, arms, selective, .. } => {
                     let target_ty = self.val_types[target].clone();
                     for arm in arms {
-                        self.infer_pattern(&arm.pattern, &target_ty, &arm.bindings)?;
+                        // A message can be anything: each arm says what it takes.
+                        let ty = if *selective { self.env.fresh_var() } else { target_ty.clone() };
+                        self.infer_pattern(&arm.pattern, &ty, &arm.bindings)?;
                     }
                 }
                 _ => {}
@@ -1293,7 +1295,22 @@ impl TypeInferrer {
                     self.env.unify(&dst, &Type::Unit)?;
                 }
             }
-            SsaOp::Receive => {}
+            SsaOp::Receive | SsaOp::RecvPeek => {}
+            SsaOp::RecvStart | SsaOp::RecvNext | SsaOp::RecvTake => {}
+            SsaOp::RecvHas => {
+                if let Some(dst) = dst_ty {
+                    self.env.unify(&dst, &Type::Bool)?;
+                }
+            }
+            SsaOp::RecvWait(after) => {
+                if let Some(after) = after {
+                    let after_ty = self.val_types[after].clone();
+                    self.env.unify(&after_ty, &Type::Int)?;
+                }
+                if let Some(dst) = dst_ty {
+                    self.env.unify(&dst, &Type::Bool)?;
+                }
+            }
             SsaOp::This => {
                 if let (Some(dst), Some(this_ty)) = (dst_ty, self.active_this_type.clone()) {
                     self.env.unify(&dst, &this_ty)?;
