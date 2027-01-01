@@ -585,7 +585,7 @@ impl TypeInferrer {
                 }),
                 "get" => Some(Type::Fn {
                     params: vec![Type::Int],
-                    ret: Box::new(option_type(*inner.clone())),
+                    ret: Box::new(result_type(*inner.clone(), Type::String)),
                 }),
                 _ => None,
             },
@@ -601,7 +601,7 @@ impl TypeInferrer {
                 }),
                 "get" => Some(Type::Fn {
                     params: vec![Type::Int],
-                    ret: Box::new(option_type(*inner.clone())),
+                    ret: Box::new(result_type(*inner.clone(), Type::String)),
                 }),
                 _ => None,
             },
@@ -617,7 +617,7 @@ impl TypeInferrer {
                 }),
                 "get" => Some(Type::Fn {
                     params: vec![Type::Int],
-                    ret: Box::new(option_type(Type::Int)),
+                    ret: Box::new(result_type(Type::Int, Type::String)),
                 }),
                 _ => None,
             },
@@ -633,7 +633,7 @@ impl TypeInferrer {
                 }),
                 "get" => Some(Type::Fn {
                     params: vec![Type::Int],
-                    ret: Box::new(option_type(Type::Float)),
+                    ret: Box::new(result_type(Type::Float, Type::String)),
                 }),
                 _ => None,
             },
@@ -645,6 +645,10 @@ impl TypeInferrer {
                 "to_string" => Some(Type::Fn {
                     params: vec![],
                     ret: Box::new(Type::String),
+                }),
+                "div" if matches!(base_ty, Type::Int) => Some(Type::Fn {
+                    params: vec![Type::Int],
+                    ret: Box::new(result_type(Type::Int, Type::String)),
                 }),
                 "is_nan" | "is_infinite" if matches!(base_ty, Type::Float) => Some(Type::Bool),
                 _ => None,
@@ -947,6 +951,47 @@ impl TypeInferrer {
             if let Err(e) = term_result {
                 self.error_span.get_or_insert(term_span);
                 return Err(e);
+            }
+        }
+
+        // The arms of a `catch` must cover every case of the error type, or have a catch-all arm.
+        for bb in &func.blocks {
+            let SsaTerminator::Match { target, arms, exhaustive: true, .. } = &bb.terminator else {
+                continue;
+            };
+            let target_ty = self.env.resolve(&self.val_types[target]);
+            let catch_all = |pat: &PatternNode| matches!(pat, PatternNode::Wildcard(_) | PatternNode::Bind(..));
+            if arms.iter().any(|arm| catch_all(&arm.pattern)) {
+                continue;
+            }
+            let missing: Vec<String> = match &target_ty {
+                Type::Variant { cases, row: None } => {
+                    let mut missing: Vec<String> = cases
+                        .keys()
+                        .filter(|case| {
+                            !arms.iter().any(|arm| {
+                                matches!(&arm.pattern, PatternNode::EnumVariant { name, args, .. }
+                                    if name.strip_prefix(':').unwrap_or(name) == case.as_str()
+                                        && args.iter().all(catch_all))
+                            })
+                        })
+                        .map(|case| format!(":{case}"))
+                        .collect();
+                    missing.sort();
+                    missing
+                }
+                _ => Vec::new(),
+            };
+            if !matches!(&target_ty, Type::Variant { row: None, .. }) || !missing.is_empty() {
+                let what = if missing.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (missing {})", missing.join(", "))
+                };
+                return Err(TypeError::Custom(format!(
+                    "In '{}', 'catch' does not cover every error of type '{}'{}; add a '_' arm",
+                    func.name, target_ty, what
+                )));
             }
         }
 

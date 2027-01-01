@@ -255,6 +255,8 @@ pub enum Expr {
         selective: bool,
         /// `after ms => body`, only in `receive:`.
         after: Option<Box<(Expr, Expr)>>,
+        /// From `catch`: type-checking refuses arms that leave a case of the target uncovered.
+        exhaustive: bool,
         span: Span,
     },
     Spawn {
