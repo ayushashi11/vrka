@@ -188,7 +188,7 @@ importing file, then in `MESH_PATH`, then in the current directory. `import std.
 names a namespace of the compiler.
 
 * `import m` binds the namespace `m` (for `import foo.bar`, `bar`; `import m as n`
-  binds `n`): `m.f()`, `m.Type`, `m.Color.Red`.
+  binds `n`): `m.f()`, `m.Type`, `m.Color:Red`.
 * `import (sqrt:, Vec2: Vec) from "util/math"` destructures like a record pattern: `sqrt:` binds
   `sqrt`, `Vec2: Vec` binds `Vec` to maths' `Vec2`. A key may name a function, struct, enum,
   protocol or constant, and binds the value and type meaning of the name together. Only names
@@ -198,8 +198,20 @@ names a namespace of the compiler.
 * A name defined twice in a module, or imported twice (or imported and defined), is an
   error. The prelude is imported into every module with the lowest priority, so a module
   can define its own `Result` or `to_string`.
-* Enum variants are reached as `Color.Red`. A bare `:Red` means the enum that has that
-  variant in the module's scope; where more than one does, prefer `Color.Red`.
+* Enum variants. A bare `:Red` means the enum that has that variant in the module's scope;
+  where more than one does, it picks by a fixed order (own enums, imported names, prelude,
+  namespaces), so write the enum out when that matters:
+  * `Color:Red` and `geo.Color:Red` name the enum (`Color` must be in scope by name; `geo` is
+    a namespace). With a payload: `geo.Color:Circle(5)`. They work in expressions and in
+    match patterns (`geo.Color:Circle(r) => ...`).
+  * `geo.:Red` names only the namespace: the variant `Red` of whichever enum in `geo` has it.
+    If one enum has it, that is the one. If several do, an expression is an error that lists
+    the candidates (`geo.Color:Red`, `geo.Shade:Red`); in a match arm it is accepted, and the
+    scrutinee decides, as for a bare `:Red`.
+  * The colon touches the enum name (no space), and the enum name starts with a capital
+    letter; otherwise `name: value` would be ambiguous. A pattern `geo.Color:Red` checks that
+    the enum and the variant exist and then matches like `:Red`.
+  * The dot form `Color.Red` is not a variant; it is an error that suggests `Color:Red`.
 
 For an implementation of a protocol, the first type is the protocol and the
 type after `for` is the implementing type. For example:

@@ -91,7 +91,7 @@ impl Resolver {
             self.implicit_prelude,
             &self.scopes.namespaces,
         )?;
-        let mut modules = graph.renamed_modules();
+        let mut modules = graph.renamed_modules()?;
         let entry_idx = graph.entry;
         let entry_module = modules[entry_idx].clone();
         self.imported_modules = modules
@@ -299,7 +299,7 @@ impl Resolver {
         }
     }
 
-    /// `m.f`, `m.Type`, `Color.Red`, `m.Color.Red`: names that go through a namespace or an enum.
+    /// `m.f`, `m.Type` and the variant forms `Color:Red`, `m.Color:Red`, `m.:Red`.
     /// `Ok(None)` means the path is not one of these (it may be a std namespace or a field).
     fn resolve_qualified(
         &self,
@@ -310,6 +310,18 @@ impl Resolver {
             return Ok(None);
         };
         let scope = &graph.scopes[self.current_module];
+        // `geo.Color:Red`, `Color:Red`, `geo.:Red`
+        if let Some(variant) = parts.last().and_then(|p| p.strip_prefix(':')) {
+            let path: Vec<&str> = parts[..parts.len() - 1].iter().map(String::as_str).collect();
+            return match graph.qualified_variant(self.current_module, &path, variant) {
+                Ok(def) => Ok(Some(ResolvedVar::EnumVariant {
+                    enum_name: Some(def.canonical.clone()),
+                    variant_name: variant.to_string(),
+                    span,
+                })),
+                Err(e) => Err(SemaError::custom(e.message(variant), span)),
+            };
+        }
         let mut rest = &parts[1..];
         let def = if let Some(&module) = scope.namespaces.get(&parts[0]) {
             let Some(def) = graph.def_of_own(module, &rest[0]) else {
@@ -327,18 +339,13 @@ impl Resolver {
         };
         match (def.kind, rest) {
             (DefKind::Enum, [variant]) => {
-                if def.variants.iter().any(|v| v == variant) {
-                    Ok(Some(ResolvedVar::EnumVariant {
-                        enum_name: Some(def.canonical.clone()),
-                        variant_name: variant.clone(),
-                        span,
-                    }))
-                } else {
-                    Err(SemaError::undefined(
-                        format!("{}.{}", def.name, variant),
-                        span,
-                    ))
-                }
+                Err(SemaError::custom(
+                    format!(
+                        "A variant is written with a colon: {}:{}",
+                        def.name, variant
+                    ),
+                    span,
+                ))
             }
             (_, []) if parts.len() > 1 && scope.namespaces.contains_key(&parts[0]) => {
                 Ok(Some(ResolvedVar::Global {

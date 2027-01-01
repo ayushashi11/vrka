@@ -32,6 +32,8 @@ pub struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token,
     peeked: Option<Token>,
+    /// The last token taken by `advance`.
+    prev_span: Span,
     /// Counts the names and spans made up for `try`/`catch`, so that no two are alike.
     synth: usize,
     /// The error names of the enclosing `catch` arms: what `rethrow` returns.
@@ -45,6 +47,7 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             peeked: None,
+            prev_span: Span::default(),
             synth: 0,
             catch_errs: Vec::new(),
         }
@@ -62,12 +65,14 @@ impl<'a> Parser<'a> {
     }
 
     pub fn advance(&mut self) -> Token {
-        if let Some(t) = self.peeked.take() {
+        let taken = if let Some(t) = self.peeked.take() {
             std::mem::replace(&mut self.current, t)
         } else {
             let next = self.lexer.next_token();
             std::mem::replace(&mut self.current, next)
-        }
+        };
+        self.prev_span = taken.span;
+        taken
     }
 
     pub fn check(&self, kind: &TokenKind) -> bool {
@@ -423,6 +428,92 @@ impl<'a> Parser<'a> {
                 span: self.current.span,
             }),
         }
+    }
+
+    /// After the identifier `head`: `.Enum`, `.:Variant` or `:Variant` segments that form a
+    /// qualified variant pattern. The pattern's name is `path:Variant`.
+    fn parse_qualified_variant_pattern(
+        &mut self,
+        head: &str,
+        start: Span,
+    ) -> Result<Option<PatternNode>, ParseError> {
+        let mut path = head.to_string();
+        let mut end = start;
+        loop {
+            if let TokenKind::Atom(variant) = self.current.kind.clone() {
+                let capitalized = path
+                    .rsplit('.')
+                    .next()
+                    .and_then(|last| last.chars().next())
+                    .is_some_and(char::is_uppercase);
+                let dotted_omitted = path.ends_with('.');
+                if !touches(end, self.current.span) || !(capitalized || dotted_omitted) {
+                    return Ok(None);
+                }
+                let atom = self.advance();
+                let mut args = Vec::new();
+                let mut span = start.merge(atom.span);
+                if self.check(&TokenKind::LParen) {
+                    self.advance();
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        args.push(self.parse_pattern()?);
+                        if !self.match_token(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    span = span.merge(self.expect(&TokenKind::RParen)?.span);
+                }
+                return Ok(Some(PatternNode::EnumVariant {
+                    name: format!("{}:{}", path, variant),
+                    args,
+                    span,
+                }));
+            }
+            if !(self.check(&TokenKind::Dot) && !path.ends_with('.')) {
+                return Ok(None);
+            }
+            // Only commit to a qualified pattern when the dots lead to an atom or an identifier
+            // that is followed by one; otherwise leave the tokens alone.
+            let next = self.peek().clone();
+            match next.kind {
+                TokenKind::Atom(_) if touches(self.current.span, next.span) => {
+                    end = self.current.span;
+                    self.advance();
+                    path.push('.');
+                }
+                TokenKind::Ident(seg) => {
+                    self.advance();
+                    let ident = self.advance();
+                    path.push('.');
+                    path.push_str(&seg);
+                    end = ident.span;
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    /// The token after the current `.` is a `:Atom` directly after it.
+    fn peek_is_adjacent_atom(&mut self) -> bool {
+        let dot = self.current.span;
+        let next = self.peek();
+        matches!(next.kind, TokenKind::Atom(_)) && touches(dot, next.span)
+    }
+
+    /// `expr` is a name (`Color`, `geo.Color`) with a capitalized last segment that the current
+    /// `:Atom` touches: `Color:Red`.
+    fn atom_follows_enum_name(&self, expr: &Expr) -> bool {
+        let last = match expr {
+            Expr::Ident(name, _) => name.as_str(),
+            Expr::FieldAccess { field, base, .. }
+                if !field.starts_with(':') && matches!(**base, Expr::Ident(..) | Expr::FieldAccess { .. }) =>
+            {
+                field.as_str()
+            }
+            _ => return false,
+        };
+        last.chars().next().is_some_and(char::is_uppercase)
+            && touches(self.prev_span, self.current.span)
     }
 
     fn check_contextual(&self, word: &str) -> bool {
@@ -867,6 +958,32 @@ impl<'a> Parser<'a> {
                 expr = Expr::Call {
                     callee: Box::new(expr),
                     args,
+                    span,
+                };
+            } else if self.check(&TokenKind::Dot) && self.peek_is_adjacent_atom() {
+                // `geo.:Red`: a variant of some enum of the namespace `geo`
+                self.advance();
+                let TokenKind::Atom(variant) = self.current.kind.clone() else {
+                    unreachable!()
+                };
+                let atom = self.advance();
+                let span = expr.span().merge(atom.span);
+                expr = Expr::FieldAccess {
+                    base: Box::new(expr),
+                    field: format!(":{}", variant),
+                    span,
+                };
+            } else if let (TokenKind::Atom(variant), true) =
+                (&self.current.kind, self.atom_follows_enum_name(&expr))
+            {
+                // `Color:Red`, `geo.Color:Red`: no space before the colon, and a capitalized
+                // enum name.
+                let variant = variant.clone();
+                let atom = self.advance();
+                let span = expr.span().merge(atom.span);
+                expr = Expr::FieldAccess {
+                    base: Box::new(expr),
+                    field: format!(":{}", variant),
                     span,
                 };
             } else if self.check(&TokenKind::Dot) {
@@ -1499,6 +1616,11 @@ impl<'a> Parser<'a> {
                 let name = s.clone();
                 let tok = self.advance();
 
+                // `geo.Color:Red`, `Color:Red`, `geo.:Red` (with a payload pattern if `(` follows)
+                if let Some(qualified) = self.parse_qualified_variant_pattern(&name, tok.span)? {
+                    return Ok(qualified);
+                }
+
                 // Check for Enum variant match Variant(p1, p2)
                 if self.check(&TokenKind::LParen) {
                     self.advance();
@@ -1870,4 +1992,10 @@ fn inner_sqrt(x: Float) -> Float:
         let module = parse(src).expect("parsed record literal and pattern");
         assert_eq!(module.items.len(), 1);
     }
+}
+
+/// `b` starts right where `a` ends, on the same line (spans are positions in the laid-out
+/// source, so the columns are compared).
+fn touches(a: Span, b: Span) -> bool {
+    a.line == b.line && b.col == a.col + (a.end - a.start)
 }
