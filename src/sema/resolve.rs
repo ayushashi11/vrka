@@ -1,10 +1,12 @@
 use super::error::SemaError;
 use super::loader::ModuleLoader;
+use super::modules::{DefKind, ModuleGraph};
 use super::scope::{ScopeManager, UpvalueDesc};
 use super::symbol::{ResolvedVar, VarKind};
 use crate::syntax::cst::*;
 use crate::syntax::token::Span;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedFunction {
@@ -40,6 +42,8 @@ pub struct ResolvedProgram {
     pub enums: Vec<ResolvedEnum>,
     pub top_level_consts: HashMap<String, LitVal>,
     pub imported_modules: Vec<Module>,
+    /// The entry module, with type names replaced by their canonical names.
+    pub module: Module,
 }
 
 pub struct Resolver {
@@ -50,6 +54,10 @@ pub struct Resolver {
     pub top_level_consts: HashMap<String, LitVal>,
     pub loader: ModuleLoader,
     pub imported_modules: Vec<Module>,
+    /// Import the prelude into every module (lowest priority). Off for bare `resolve`.
+    pub implicit_prelude: bool,
+    graph: Option<Rc<ModuleGraph>>,
+    current_module: usize,
     resolving_method: bool,
 }
 
@@ -67,82 +75,74 @@ impl Resolver {
             top_level_consts: HashMap::new(),
             loader,
             imported_modules: Vec::new(),
+            implicit_prelude: false,
+            graph: None,
+            current_module: 0,
             resolving_method: false,
         }
     }
 
+    /// Resolve `module` and everything it imports. Every module is loaded once and resolved in
+    /// its own scope (see `ModuleGraph`).
     pub fn resolve_module(&mut self, module: &Module) -> Result<ResolvedProgram, SemaError> {
-        // ── Phase 1: Top-level Declaration Discovery ─────────────────────────
-        for item in &module.items {
-            match item {
-                Item::Decl(Decl::Fn(f)) => {
-                    let module_path = module.path.to_string_lossy().to_string();
-                    let compiled_name = self.compiled_function_name(&module_path, &f.name);
-                    self.scopes
-                        .register_global_compiled(f.name.clone(), compiled_name, f.span)?;
-                }
-                Item::Decl(Decl::Struct(s)) => {
-                    let module_path = module.path.to_string_lossy().to_string();
-                    self.scopes.register_global_compiled(
-                        s.name.clone(),
-                        format!("{}.{}", module_path, s.name),
-                        s.span,
-                    )?;
-                }
-                Item::Decl(Decl::Enum(e)) => {
-                    let module_path = module.path.to_string_lossy().to_string();
-                    self.scopes.register_global_compiled(
-                        e.name.clone(),
-                        format!("{}.{}", module_path, e.name),
-                        e.span,
-                    )?;
-                    for v in &e.variants {
-                        self.scopes
-                            .register_enum_variant(e.name.clone(), v.name.clone(), v.span);
-                    }
-                }
-                Item::Decl(Decl::Protocol(p)) => {
-                    self.scopes.register_global(p.name.clone(), p.span)?;
-                }
-                Item::Decl(Decl::Impl(_)) => {}
-                Item::Decl(Decl::Import(imp)) => {
-                    self.resolve_import(imp)?;
-                }
-                Item::Stmt(Stmt::Const {
-                    name, init, span, ..
-                }) => {
-                    self.scopes.register_global(name.clone(), *span)?;
-                    if let Expr::Literal(lit, _) = init {
-                        self.top_level_consts.insert(name.clone(), lit.clone());
-                    }
-                }
-                Item::Stmt(_) => {}
-            }
-        }
+        let graph = ModuleGraph::build(
+            module,
+            &self.loader,
+            self.implicit_prelude,
+            &self.scopes.namespaces,
+        )?;
+        let mut modules = graph.renamed_modules();
+        let entry_idx = graph.entry;
+        let entry_module = modules[entry_idx].clone();
+        self.imported_modules = modules
+            .drain(..)
+            .enumerate()
+            .filter(|(idx, _)| *idx != entry_idx)
+            .map(|(_, m)| m)
+            .collect();
+        let graph = Rc::new(graph);
+        self.graph = Some(graph.clone());
 
-        self.validate_protocol_implementations(module)?;
+        self.validate_protocol_implementations(&entry_module)?;
 
-        // ── Phase 2: Body Resolution ─────────────────────────────────────────
-        for item in &module.items {
-            match item {
-                Item::Decl(Decl::Fn(f)) => {
-                    self.resolve_fn_def(f, module.path.to_string_lossy().to_string(), false)?;
-                }
-                Item::Decl(Decl::Impl(impl_def)) => {
-                    for method in &impl_def.methods {
-                        self.resolve_fn_def(
-                            method,
-                            impl_compiled_parent(&module.path, impl_def),
-                            true,
-                        )?;
+        // Dependencies first; the entry module is last.
+        let mut imported = self.imported_modules.clone().into_iter();
+        for idx in 0..graph.nodes.len() {
+            let current = if idx == entry_idx {
+                entry_module.clone()
+            } else {
+                imported.next().expect("one module per graph node")
+            };
+            self.enter_module(idx, &current);
+            let file = current.path.display().to_string();
+            let in_file = |e: SemaError| if idx == entry_idx { e } else { e.in_file(file.clone()) };
+            for item in &current.items {
+                match item {
+                    Item::Decl(Decl::Fn(f)) => {
+                        if f.name == "main" && idx != entry_idx {
+                            continue;
+                        }
+                        self.resolve_fn_def(f, current.path.to_string_lossy().to_string(), false)
+                            .map_err(&in_file)?;
                     }
-                }
-                Item::Decl(_) => {}
-                Item::Stmt(stmt) => {
-                    self.resolve_stmt(stmt)?;
+                    Item::Decl(Decl::Impl(impl_def)) => {
+                        for method in &impl_def.methods {
+                            self.resolve_fn_def(
+                                method,
+                                impl_compiled_parent(&current.path, impl_def),
+                                true,
+                            )
+                            .map_err(&in_file)?;
+                        }
+                    }
+                    Item::Stmt(stmt) if idx == entry_idx => {
+                        self.resolve_stmt(stmt)?;
+                    }
+                    _ => {}
                 }
             }
         }
+        let module = &entry_module;
 
         let has_main = module.items.iter().any(|item| match item {
             Item::Decl(Decl::Fn(f)) => f.name == "main",
@@ -159,23 +159,35 @@ impl Resolver {
                 compiled_name: "main".to_string(),
                 total_locals: global_scope.next_slot,
                 upvalues: global_scope.upvalues.clone(),
-                span: Span {
-                    start: 0,
-                    end: 0,
-                    line: 1,
-                    col: 1,
-                },
+                span: Span::new(0, 0, 1, 1),
             });
         }
 
         let mut structs = Vec::new();
         let mut enums = Vec::new();
-        for struct_module in std::iter::once(module).chain(self.imported_modules.iter()) {
+        let module_order: Vec<(usize, &Module)> = std::iter::once((entry_idx, module))
+            .chain(
+                (0..graph.nodes.len())
+                    .filter(|idx| *idx != entry_idx)
+                    .zip(self.imported_modules.iter()),
+            )
+            .collect();
+        for (module_idx, struct_module) in module_order {
             let module_path = struct_module.path.to_string_lossy();
+            // Types are known by their canonical names in the renamed modules; their bytecode
+            // names come from the definitions.
+            let compiled_of = |canonical: &str| {
+                graph
+                    .own_defs_in_order(module_idx)
+                    .into_iter()
+                    .find(|d| d.canonical == canonical && d.kind != DefKind::Fn)
+                    .map(|d| d.compiled.clone())
+                    .unwrap_or_else(|| format!("{}.{}", module_path, canonical))
+            };
             for item in &struct_module.items {
                 match item {
                     Item::Decl(Decl::Struct(def)) => {
-                        let compiled_name = format!("{}.{}", module_path, def.name);
+                        let compiled_name = compiled_of(&def.name);
                         let mut methods = Vec::new();
                         for impl_item in &struct_module.items {
                             let Item::Decl(Decl::Impl(impl_def)) = impl_item else {
@@ -206,7 +218,7 @@ impl Resolver {
                     }
                     Item::Decl(Decl::Enum(def)) => enums.push(ResolvedEnum {
                         name: def.name.clone(),
-                        compiled_name: format!("{}.{}", module_path, def.name),
+                        compiled_name: compiled_of(&def.name),
                         variants: def.variants.clone(),
                         span: def.span,
                     }),
@@ -222,114 +234,120 @@ impl Resolver {
             enums,
             top_level_consts: std::mem::take(&mut self.top_level_consts),
             imported_modules: std::mem::take(&mut self.imported_modules),
+            module: entry_module,
         })
     }
 
-    fn resolve_import(&mut self, imp: &ImportDef) -> Result<(), SemaError> {
-        match &imp.target {
-            ImportTarget::Dotted(parts) => {
-                let full = parts.join(".");
-                if let Some(symbols) = self.scopes.namespaces.get(&full).cloned() {
-                    for sym in symbols {
-                        let _ = self.scopes.register_global(sym, imp.span);
-                    }
+    /// Install the scope of module `idx`: the names it sees, and the enum a bare `:Variant`
+    /// means in it.
+    fn enter_module(&mut self, idx: usize, module: &Module) {
+        let graph = self.graph.clone().expect("module graph");
+        let scope = &graph.scopes[idx];
+        self.current_module = idx;
+        self.scopes.globals.clear();
+        self.scopes.global_compiled_names.clear();
+        self.scopes.enum_variants.clear();
+        for (name, &def) in &scope.names {
+            let def = &graph.defs[def];
+            self.scopes.globals.insert(name.clone(), def.span);
+            self.scopes
+                .global_compiled_names
+                .insert(name.clone(), def.compiled.clone());
+        }
+        for parts in &scope.std_imports {
+            if let Some(symbols) = self.scopes.namespaces.get(&parts.join(".")).cloned() {
+                for sym in symbols {
+                    let _ = self.scopes.register_global(sym, Span::new(0, 0, 1, 1));
                 }
-            }
-            ImportTarget::Path(path_str) | ImportTarget::Ident(path_str) => {
-                let resolved_path = self.loader.resolve_path(path_str).ok_or_else(|| {
-                    SemaError::import_error(
-                        format!("Cannot resolve module '{}'", path_str),
-                        imp.span,
-                    )
-                })?;
-
-                let (imported_module, _canonical) = self
-                    .loader
-                    .load_file(&resolved_path)
-                    .map_err(|e| SemaError::import_error(e, imp.span))?;
-
-                // 1. Discover top-level declarations of imported module
-                for item in &imported_module.items {
-                    match item {
-                        Item::Decl(Decl::Fn(f)) => {
-                            if f.name != "main" {
-                                let module_path =
-                                    imported_module.path.to_string_lossy().to_string();
-                                let _ = self.scopes.register_global_compiled(
-                                    f.name.clone(),
-                                    self.compiled_function_name(&module_path, &f.name),
-                                    f.span,
-                                );
-                            }
-                        }
-                        Item::Decl(Decl::Struct(s)) => {
-                            let module_path = imported_module.path.to_string_lossy().to_string();
-                            let _ = self.scopes.register_global_compiled(
-                                s.name.clone(),
-                                format!("{}.{}", module_path, s.name),
-                                s.span,
-                            );
-                        }
-                        Item::Decl(Decl::Enum(e)) => {
-                            let module_path = imported_module.path.to_string_lossy().to_string();
-                            let _ = self.scopes.register_global_compiled(
-                                e.name.clone(),
-                                format!("{}.{}", module_path, e.name),
-                                e.span,
-                            );
-                            for v in &e.variants {
-                                self.scopes.register_enum_variant(
-                                    e.name.clone(),
-                                    v.name.clone(),
-                                    v.span,
-                                );
-                            }
-                        }
-                        Item::Decl(Decl::Protocol(p)) => {
-                            let _ = self.scopes.register_global(p.name.clone(), p.span);
-                        }
-                        Item::Decl(Decl::Import(nested_imp)) => {
-                            self.resolve_import(nested_imp)?;
-                        }
-                        Item::Stmt(Stmt::Const {
-                            name, init, span, ..
-                        }) => {
-                            let _ = self.scopes.register_global(name.clone(), *span);
-                            if let Expr::Literal(lit, _) = init {
-                                self.top_level_consts.insert(name.clone(), lit.clone());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                // 2. Resolve bodies of imported module
-                for item in &imported_module.items {
-                    match item {
-                        Item::Decl(Decl::Fn(f)) => {
-                            self.resolve_fn_def(
-                                f,
-                                imported_module.path.to_string_lossy().to_string(),
-                                false,
-                            )?;
-                        }
-                        Item::Decl(Decl::Impl(impl_def)) => {
-                            for method in &impl_def.methods {
-                                self.resolve_fn_def(
-                                    method,
-                                    impl_compiled_parent(&imported_module.path, impl_def),
-                                    true,
-                                )?;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                self.imported_modules.push(imported_module);
             }
         }
-        Ok(())
+
+        let mut variants: Vec<&str> = Vec::new();
+        let prelude_own = graph
+            .prelude
+            .into_iter()
+            .flat_map(|p| graph.nodes[p].own.values());
+        let enums_here = scope
+            .names
+            .values()
+            .chain(prelude_own)
+            .chain(scope.namespaces.values().flat_map(|m| graph.nodes[*m].own.values()))
+            .map(|d| &graph.defs[*d])
+            .filter(|d| d.kind == DefKind::Enum);
+        for def in enums_here {
+            variants.extend(def.variants.iter().map(String::as_str));
+        }
+        for variant in variants {
+            if let Some(def) = graph.bare_variant_enum(idx, variant) {
+                self.scopes
+                    .enum_variants
+                    .insert(variant.to_string(), (def.canonical.clone(), def.span));
+            }
+        }
+
+        for item in &module.items {
+            if let Item::Stmt(Stmt::Const {
+                name,
+                init: Expr::Literal(lit, _),
+                ..
+            }) = item
+            {
+                if let Some(def) = graph.def_of_own(idx, name) {
+                    self.top_level_consts.insert(def.compiled.clone(), lit.clone());
+                }
+            }
+        }
+    }
+
+    /// `m.f`, `m.Type`, `Color.Red`, `m.Color.Red`: names that go through a namespace or an enum.
+    /// `Ok(None)` means the path is not one of these (it may be a std namespace or a field).
+    fn resolve_qualified(
+        &self,
+        parts: &[String],
+        span: Span,
+    ) -> Result<Option<ResolvedVar>, SemaError> {
+        let Some(graph) = self.graph.as_ref() else {
+            return Ok(None);
+        };
+        let scope = &graph.scopes[self.current_module];
+        let mut rest = &parts[1..];
+        let def = if let Some(&module) = scope.namespaces.get(&parts[0]) {
+            let Some(def) = graph.def_of_own(module, &rest[0]) else {
+                return Err(SemaError::undefined(
+                    format!("{}.{}", parts[0], rest[0]),
+                    span,
+                ));
+            };
+            rest = &rest[1..];
+            def
+        } else if let Some(&def) = scope.names.get(&parts[0]) {
+            &graph.defs[def]
+        } else {
+            return Ok(None);
+        };
+        match (def.kind, rest) {
+            (DefKind::Enum, [variant]) => {
+                if def.variants.iter().any(|v| v == variant) {
+                    Ok(Some(ResolvedVar::EnumVariant {
+                        enum_name: Some(def.canonical.clone()),
+                        variant_name: variant.clone(),
+                        span,
+                    }))
+                } else {
+                    Err(SemaError::undefined(
+                        format!("{}.{}", def.name, variant),
+                        span,
+                    ))
+                }
+            }
+            (_, []) if parts.len() > 1 && scope.namespaces.contains_key(&parts[0]) => {
+                Ok(Some(ResolvedVar::Global {
+                    name: def.compiled.clone(),
+                    span,
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn resolve_fn_def(
@@ -760,11 +778,22 @@ impl Resolver {
                 Ok(())
             }
             Expr::FieldAccess { base, field, span } => {
-                // Check if base is a dotted path (e.g. std.io.println or math.sin)
+                // Check if base is a dotted path (e.g. std.io.println, m.f or Color.Red)
                 if let Some(parts) = self.collect_dotted_path(base, field) {
-                    if let Ok(resolved) = self.scopes.resolve_dotted_path(&parts, *span) {
-                        self.var_resolutions.insert(*span, resolved);
-                        return Ok(());
+                    // A local variable hides a module or type of the same name.
+                    let first_is_variable = matches!(
+                        self.scopes.resolve(&parts[0], *span),
+                        Ok(ResolvedVar::Local { .. } | ResolvedVar::Upvalue { .. })
+                    );
+                    if !first_is_variable {
+                        if let Some(resolved) = self.resolve_qualified(&parts, *span)? {
+                            self.var_resolutions.insert(*span, resolved);
+                            return Ok(());
+                        }
+                        if let Ok(resolved) = self.scopes.resolve_dotted_path(&parts, *span) {
+                            self.var_resolutions.insert(*span, resolved);
+                            return Ok(());
+                        }
                     }
                 }
                 // Otherwise it's a dynamic/prototype object member access: resolve base
@@ -1197,7 +1226,7 @@ mod tests {
 
         let main_src = format!(
             r#"
-            import "{}";
+            import (double_it:) from "{}";
             fn main() -> Int: {{
                 return double_it(21);
             }}
@@ -1252,10 +1281,10 @@ mod tests {
 
         let main_src = format!(
             r#"
-            import "{}";
-            import "{}";
+            import "{}" as first;
+            import "{}" as second;
             fn main() -> Int: {{
-                return shared();
+                return first.shared();
             }}
             "#,
             first_path.display(),
@@ -1325,7 +1354,7 @@ mod tests {
         let main_src = r#"
             import calc;
             fn main() -> Int: {
-                return triple_it(10);
+                return calc.triple_it(10);
             }
         "#;
 
@@ -1389,7 +1418,8 @@ mod tests {
         let res = resolve_with_loader(&module, loader);
         assert!(res.is_err());
         let err_msg = format!("{}", res.unwrap_err());
-        assert!(err_msg.contains("Circular import detected"));
+        assert!(err_msg.contains("Circular import"));
+        assert!(err_msg.contains("mod_a.mesh") && err_msg.contains("mod_b.mesh"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

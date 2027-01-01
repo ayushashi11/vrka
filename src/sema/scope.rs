@@ -128,7 +128,7 @@ pub struct ScopeManager {
     pub globals: HashMap<String, Span>,
     pub global_compiled_names: HashMap<String, String>,
     pub namespaces: HashMap<String, Vec<String>>, // namespace name -> list of child symbols / namespaces
-    pub enum_variants: HashMap<String, (String, Span)>, // variant_name -> (enum_name, span)
+    pub enum_variants: HashMap<String, (String, Span)>, // variant_name -> (enum_name, span) of the module being resolved
 }
 
 impl ScopeManager {

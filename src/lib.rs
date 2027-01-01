@@ -17,13 +17,15 @@ pub use mir::{
 };
 pub use sema::{
     ModuleLoader, ResolvedEnum, ResolvedFunction, ResolvedProgram, ResolvedStruct, ResolvedVar,
-    SemaError, VarKind, resolve, resolve_with_loader,
+    SemaError, VarKind, analyze, resolve, resolve_with_loader,
 };
 pub use syntax::{Module, ParseError, parse, parse_expression, parse_with_path};
 pub use types::{RowVarId, Type, TypeEnv, TypeError, TypeInferrer, TypeVarId};
 
 pub const PRELUDE_SOURCE: &str = include_str!("../stdlib/prelude.mesh");
 
+/// Adds an explicit import of the prelude. `analyze` imports the prelude into every module by
+/// itself, so the compiler no longer needs this.
 pub fn ensure_prelude_imported(module: &mut syntax::Module) {
     if module.path == std::path::Path::new("__ionvm.prelude") {
         return;
@@ -45,12 +47,8 @@ pub fn ensure_prelude_imported(module: &mut syntax::Module) {
             0,
             syntax::Item::Decl(syntax::Decl::Import(syntax::ImportDef {
                 target: syntax::ImportTarget::Path("__ionvm.prelude".to_string()),
-                span: syntax::Span {
-                    start: 0,
-                    end: 0,
-                    line: 1,
-                    col: 1,
-                },
+                binding: syntax::ImportBinding::Namespace { alias: None },
+                span: syntax::Span::new(0, 0, 1, 1),
             })),
         );
     }
@@ -68,19 +66,18 @@ pub fn compile_with_path(
     source: &str,
     file_path: Option<&std::path::Path>,
 ) -> std::result::Result<vmm::bytecode::instruction::Bytecode, CompileError> {
-    let mut module = parse_with_path(
+    let module = parse_with_path(
         source,
         file_path
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::path::PathBuf::from("<memory>")),
     )?;
-    ensure_prelude_imported(&mut module);
     let loader =
         sema::ModuleLoader::new(file_path.and_then(|p| p.parent().map(|d| d.to_path_buf())));
-    let resolved = sema::resolve_with_loader(&module, loader)?;
-    let ssa = build_ssa_program(&resolved, &module);
+    let resolved = sema::analyze(&module, loader)?;
+    let ssa = build_ssa_program(&resolved, &resolved.module);
     let mut inferrer = TypeInferrer::new();
-    inferrer.register_program_declarations(&resolved, &module);
+    inferrer.register_program_declarations(&resolved, &resolved.module);
     let type_maps = inferrer
         .infer_program(&ssa)
         .map_err(|e| CompileError::from_type_error(e, inferrer.error_span))?;

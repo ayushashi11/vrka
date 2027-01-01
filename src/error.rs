@@ -62,6 +62,7 @@ impl CompileError {
                 SemaError::ReturnOutsideFunction { line, col } => Some((*line, *col)),
                 SemaError::ImportError { line, col, .. } => Some((*line, *col)),
                 SemaError::Custom { line, col, .. } => Some((*line, *col)),
+                SemaError::InFile { .. } => None,
             },
             CompileError::TypeAt { line, col, .. } => Some((*line, *col)),
             _ => None,

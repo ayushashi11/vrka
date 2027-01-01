@@ -132,18 +132,17 @@ fn diagnostic(message: String, line: usize, col: usize) -> FfiValue {
 /// the instruction whose constraint failed (1:1 if none was recorded).
 pub fn check_source(src: &str, path: Option<&str>) -> Vec<FfiValue> {
     let file = path.map(std::path::PathBuf::from);
-    let mut module = match crate::syntax::parse_with_path(
+    let module = match crate::syntax::parse_with_path(
         src,
         file.clone().unwrap_or_else(|| std::path::PathBuf::from("<memory>")),
     ) {
         Ok(m) => m,
         Err(e) => return vec![diagnostic(e.message, e.span.line, e.span.col)],
     };
-    crate::ensure_prelude_imported(&mut module);
     let loader = crate::ModuleLoader::new(
         file.as_deref().and_then(|p| p.parent().map(|d| d.to_path_buf())),
     );
-    let resolved = match crate::sema::resolve_with_loader(&module, loader) {
+    let resolved = match crate::sema::analyze(&module, loader) {
         Ok(r) => r,
         Err(e) => {
             let err = crate::CompileError::from(e);
@@ -151,9 +150,9 @@ pub fn check_source(src: &str, path: Option<&str>) -> Vec<FfiValue> {
             return vec![diagnostic(err.to_string(), line, col)];
         }
     };
-    let ssa = build_ssa_program(&resolved, &module);
+    let ssa = build_ssa_program(&resolved, &resolved.module);
     let mut inferrer = TypeInferrer::new();
-    inferrer.register_program_declarations(&resolved, &module);
+    inferrer.register_program_declarations(&resolved, &resolved.module);
     match inferrer.infer_program(&ssa) {
         Ok(_) => Vec::new(),
         Err(e) => {

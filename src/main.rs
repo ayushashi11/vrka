@@ -135,7 +135,7 @@ fn main() -> anyhow::Result<()> {
     let file_label = file_path.as_deref().unwrap_or("<stdin>");
 
     // ── Pass 1: Lex + Parse ──────────────────────────────────────────────────
-    let mut module = match parse_with_path(&source_code, std::path::PathBuf::from(file_label)) {
+    let module = match parse_with_path(&source_code, std::path::PathBuf::from(file_label)) {
         Ok(m) => m,
         Err(e) => {
             let err = CompileError::from(e);
@@ -143,7 +143,6 @@ fn main() -> anyhow::Result<()> {
             process::exit(1);
         }
     };
-    lang::ensure_prelude_imported(&mut module);
 
     if show_ast || show_all {
         println!("=== [Pass 1: Parsed CST / AST] ===");
@@ -157,7 +156,7 @@ fn main() -> anyhow::Result<()> {
         path.parent().map(|d| d.to_path_buf())
     });
     let loader = lang::ModuleLoader::new(file_dir);
-    let resolved = match lang::resolve_with_loader(&module, loader) {
+    let resolved = match lang::analyze(&module, loader) {
         Ok(r) => r,
         Err(e) => {
             let err = CompileError::from(e);
@@ -194,7 +193,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ── Pass 3: SSA + CST MIR Construction ──────────────────────────────────
-    let ssa = build_ssa_program(&resolved, &module);
+    let ssa = build_ssa_program(&resolved, &resolved.module);
 
     if show_mir || show_all {
         println!("=== [Pass 3: SSA + CST MIR] ===");
@@ -206,7 +205,7 @@ fn main() -> anyhow::Result<()> {
 
     // ── Pass 4: Type Resolution (Row Polymorphism & Specialization) ──────────
     let mut inferrer = TypeInferrer::new();
-    inferrer.register_program_declarations(&resolved, &module);
+    inferrer.register_program_declarations(&resolved, &resolved.module);
 
     let type_maps = match inferrer.infer_program(&ssa) {
         Ok(maps) => maps,

@@ -615,7 +615,12 @@ impl<'a> SsaBuilder<'a> {
                 }
                 if let Some(val) = self.get_var(name) {
                     val
-                } else if let Some(lit) = self.resolved.top_level_consts.get(name) {
+                } else if let Some(lit) = match self.resolved.var_resolutions.get(&span) {
+                    Some(ResolvedVar::Global { name: compiled, .. }) => {
+                        self.resolved.top_level_consts.get(compiled)
+                    }
+                    _ => None,
+                } {
                     let val = self.current_func.new_value(Some(name.clone()), span);
                     self.current_func.const_values.insert(val, lit.clone());
                     val
@@ -696,7 +701,9 @@ impl<'a> SsaBuilder<'a> {
                 self.emit_inst(SsaOp::Unary(*op, val), None, span)
             }
             Expr::Call { callee, args, .. } => {
-                if let Expr::Atom(_, variant_span) = callee.as_ref() {
+                if let Expr::Atom(_, variant_span) | Expr::FieldAccess { span: variant_span, .. } =
+                    callee.as_ref()
+                {
                     if let Some(ResolvedVar::EnumVariant {
                         enum_name: Some(enum_name),
                         variant_name,
@@ -716,7 +723,9 @@ impl<'a> SsaBuilder<'a> {
                         );
                     }
                 }
-                if let Expr::Ident(_, callee_span) = callee.as_ref() {
+                if let Expr::Ident(_, callee_span) | Expr::FieldAccess { span: callee_span, .. } =
+                    callee.as_ref()
+                {
                     if let Some(ResolvedVar::Global { name, .. }) =
                         self.resolved.var_resolutions.get(callee_span)
                     {
@@ -763,6 +772,33 @@ impl<'a> SsaBuilder<'a> {
                     self.emit_inst(
                         SsaOp::QualifiedGlobal(path.clone()),
                         Some(field.clone()),
+                        span,
+                    )
+                } else if let Some(ResolvedVar::Global { name, .. }) =
+                    self.resolved.var_resolutions.get(&span)
+                {
+                    // `module.name`
+                    if let Some(lit) = self.resolved.top_level_consts.get(name) {
+                        let val = self.current_func.new_value(Some(field.clone()), span);
+                        self.current_func.const_values.insert(val, lit.clone());
+                        val
+                    } else {
+                        self.emit_inst(SsaOp::GlobalRef(name.clone()), Some(field.clone()), span)
+                    }
+                } else if let Some(ResolvedVar::EnumVariant {
+                    enum_name: Some(enum_name),
+                    variant_name,
+                    ..
+                }) = self.resolved.var_resolutions.get(&span)
+                {
+                    // `Enum.Variant` without a payload
+                    self.emit_inst(
+                        SsaOp::MakeEnum {
+                            enum_name: enum_name.clone(),
+                            variant_name: variant_name.clone(),
+                            args: Vec::new(),
+                        },
+                        Some(format!("{}::{}", enum_name, variant_name)),
                         span,
                     )
                 } else {
