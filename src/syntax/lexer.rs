@@ -22,6 +22,7 @@ pub struct Lexer<'a> {
     line: usize,
     col: usize,
     mode_stack: Vec<LexMode>,
+    pos_map: Vec<super::layout::PosEntry>,
 }
 
 impl<'a> Lexer<'a> {
@@ -32,7 +33,15 @@ impl<'a> Lexer<'a> {
             line: 1,
             col: 1,
             mode_stack: vec![LexMode::Normal],
+            pos_map: Vec::new(),
         }
+    }
+
+    /// Report token lines and columns of the original source instead of
+    /// positions in the laid-out text, using the map from `layout_with_map`.
+    pub fn with_position_map(mut self, map: Vec<super::layout::PosEntry>) -> Self {
+        self.pos_map = map;
+        self
     }
 
     pub fn save(&self) -> LexViewSave {
@@ -129,6 +138,19 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn next_token(&mut self) -> Token {
+        let mut tok = self.next_token_raw();
+        if !self.pos_map.is_empty() {
+            let idx = self.pos_map.partition_point(|e| e.offset <= tok.span.start);
+            if idx > 0 {
+                let e = self.pos_map[idx - 1];
+                tok.span.line = e.line;
+                tok.span.col = e.col;
+            }
+        }
+        tok
+    }
+
+    fn next_token_raw(&mut self) -> Token {
         self.skip_whitespace();
 
         let start_pos = self.pos;

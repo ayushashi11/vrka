@@ -357,6 +357,13 @@ impl Builtins {
             doc: "Performs syntax, semantic, and type checking, returning diagnostic errors",
         });
         self.register(BuiltinFn {
+            name: "mesh_check_at",
+            param_types: vec![Type::String, Type::String],
+            is_variadic: false,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(0)),
+            doc: "Like mesh_check, with imports resolved relative to the given file path",
+        });
+        self.register(BuiltinFn {
             name: "mesh_format",
             param_types: vec![Type::String],
             is_variadic: false,
