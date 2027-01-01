@@ -3,76 +3,112 @@
 
 import "formatter.mesh";
 
-fn send_response(client_fd: Int, id: Any, result_json: String):
-    let body = "{\"jsonrpc\":\"2.0\",\"id\":" + to_string(id) + ",\"result\":" + result_json + "}"
-    let len_str = to_string(str_len(body))
-    let msg = "Content-Length: " + len_str + "\r\n\r\n" + body
+fn send_json(client_fd: Int, body: String):
+    let msg = "Content-Length: " + to_string(str_len(body)) + "\r\n\r\n" + body
     tcp_send(client_fd, msg)
 
-fn handle_lsp_message(client_fd: Int, raw: String, current_doc: String) -> String:
-    let idx = str_index_of(raw, "{")
-    if idx < 0:
-        return current_doc
+fn send_response(client_fd: Int, id_json: String, result_json: String):
+    send_json(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":" + result_json + "}")
 
-    let body = str_slice(raw, idx, str_len(raw))
-    let method = json_get(body, "method")
-    let id = json_get(body, "id")
+fn uri_to_path(uri: String) -> String:
+    if str_starts_with(uri, "file://"):
+        return str_slice(uri, 7, str_len(uri))
+    return uri
+
+# Runs the compiler front end on the document and publishes the result.
+# Compiler positions are 1-based; LSP positions are 0-based.
+fn publish_diagnostics(client_fd: Int, uri: String, doc: String):
+    let diags = mesh_check_at(doc, uri_to_path(uri))
+    let items = ""
+    let i = 0
+    while i < len(diags):
+        let d = diags[i]
+        i = i + 1
+        let line = d.line - 1
+        let col = d.col - 1
+        if line < 0:
+            line = 0
+        if col < 0:
+            col = 0
+        let range = "{\"start\":{\"line\":" + to_string(line) + ",\"character\":" + to_string(col) + "},\"end\":{\"line\":" + to_string(line) + ",\"character\":" + to_string(col + 1) + "}}"
+        let item = "{\"range\":" + range + ",\"severity\":" + to_string(d.severity) + ",\"source\":\"mesh\",\"message\":" + json_stringify(d.message) + "}"
+        if str_len(items) > 0:
+            items = items + ","
+        items = items + item
+    send_json(client_fd, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" + json_stringify(uri) + ",\"diagnostics\":[" + items + "]}}")
+
+fn handle_lsp_message(client_fd: Int, body: String, current_doc: String) -> String:
+    let method = json_get(body, "method").unwrap_or("")
+    let id_json = json_stringify(json_get(body, "id").unwrap_or(0))
 
     if method == "initialize":
         let caps = "{\"capabilities\":{\"textDocumentSync\":1,\"documentFormattingProvider\":true,\"hoverProvider\":true}}"
-        send_response(client_fd, id, caps)
+        send_response(client_fd, id_json, caps)
         return current_doc
 
     if method == "textDocument/didOpen":
-        let doc = json_get(body, "params.textDocument.text")
-        if str_len(doc) > 0:
-            return doc
-        return current_doc
+        let doc = json_get(body, "params.textDocument.text").unwrap_or("")
+        let uri = json_get(body, "params.textDocument.uri").unwrap_or("")
+        publish_diagnostics(client_fd, uri, doc)
+        return doc
 
     if method == "textDocument/didChange":
-        let doc = json_get(body, "params.contentChanges.0.text")
-        if str_len(doc) == 0:
-            doc = json_get(body, "params.textDocument.text")
-        if str_len(doc) > 0:
-            return doc
-        return current_doc
+        let uri = json_get(body, "params.textDocument.uri").unwrap_or("")
+        let msg = json_parse(body)
+        let doc = msg.params.contentChanges[0].text
+        publish_diagnostics(client_fd, uri, doc)
+        return doc
 
     if method == "textDocument/formatting":
-        let doc = json_get(body, "params.textDocument.text")
+        let doc = json_get(body, "params.textDocument.text").unwrap_or("")
         if str_len(doc) == 0:
             doc = current_doc
         let formatted = mesh_format(doc)
-        let esc = str_replace(formatted, "\\", "\\\\")
-        esc = str_replace(esc, "\"", "\\\"")
-        esc = str_replace(esc, "\n", "\\n")
-        let edit = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":999999,\"character\":0}},\"newText\":\"" + esc + "\"}]"
-        send_response(client_fd, id, edit)
+        let edit = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":999999,\"character\":0}},\"newText\":" + json_stringify(formatted) + "}]"
+        send_response(client_fd, id_json, edit)
         return doc
 
     if method == "textDocument/hover":
         let hover_res = "{\"contents\":\"Mesh Programming Language Toolchain\"}"
-        send_response(client_fd, id, hover_res)
+        send_response(client_fd, id_json, hover_res)
         return current_doc
 
     if method == "shutdown":
-        send_response(client_fd, id, "null")
+        send_response(client_fd, id_json, "null")
         return current_doc
 
     return current_doc
+
+# A read may hold several Content-Length framed messages; handle each in turn.
+# Messages split across reads are not reassembled.
+fn handle_chunk(client_fd: Int, chunk: String, current_doc: String) -> String:
+    let doc = current_doc
+    let rest = chunk
+    let more = true
+    while more:
+        let h = str_index_of(rest, "Content-Length:")
+        let sep = str_index_of(rest, "\r\n\r\n")
+        if h < 0 or sep < 0:
+            more = false
+        else:
+            let len = str_to_int(str_trim(str_slice(rest, h + 15, sep))).unwrap_or(0)
+            let start = sep + 4
+            doc = handle_lsp_message(client_fd, str_slice(rest, start, start + len), doc)
+            rest = str_slice(rest, start + len, str_len(rest))
+    return doc
 
 fn serve_client(client_fd: Int):
     let doc = ""
     let running = true
     while running:
-        let chunk = tcp_recv(client_fd, 8192)
+        let chunk = tcp_recv(client_fd, 262144)
         if str_len(chunk) == 0:
             running = false
         else:
-            let method = json_get(chunk, "method")
-            if method == "exit":
+            if str_index_of(chunk, "\"method\":\"exit\"") >= 0:
                 running = false
             else:
-                doc = handle_lsp_message(client_fd, chunk, doc)
+                doc = handle_chunk(client_fd, chunk, doc)
     tcp_close(client_fd)
 
 fn main():
