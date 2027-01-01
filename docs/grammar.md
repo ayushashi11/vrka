@@ -212,6 +212,29 @@ names a namespace of the compiler.
     letter; otherwise `name: value` would be ambiguous. A pattern `geo.Color:Red` checks that
     the enum and the variant exist and then matches like `:Red`.
   * The dot form `Color.Red` is not a variant; it is an error that suggests `Color:Red`.
+* Capitalised names that are not variants. A colon only forms a variant when it touches a
+  capitalised name: `Color:Red`. Everywhere else `Name:` is a key or an annotation, and a
+  space after the colon keeps it so:
+  * `c.Red` is a field read; `(Red: 1)`, `(Red:)` (shorthand) and the patterns
+    `(Red: r)`, `(Red:)` are records with a capitalised key; `(Red: Color:Green)` is a key
+    with a variant as value; `x: Color` and `Red: Int` are annotations. Constructors take
+    positional arguments (`Color(1, 2)`), not `Color(Red: 1)`; `Color(Red: r)` works as a
+    pattern.
+  * `(Red:Blue)`, with no space, is read as the variant `Blue` of `Red`, so it fails with
+    "'Red' is not an enum"; the message says to put a space after the colon.
+  * `.` always reads a field when the left side is a value. A local, parameter or upvalue
+    named `Color` shadows an enum or namespace `Color` for `.` (`Color.Red` is then a field
+    read), never for `:` (`Color:Red` is always the enum). `Color.Red` with no such value and
+    `Color` an enum is the error above.
+  * `geo.Color.Red`: a local value `geo` shadows the namespace, so it is a field read.
+    Otherwise `geo.Color` is the struct or enum of module `geo`, and `.Red` on a type is an
+    error; write `geo.Color:Red` for a variant. Modules have no objects: a top-level `const`
+    must be a literal (it is an error otherwise when the module has `main`), so there is no
+    `geo.Color.Red` field of a module-level object.
+  * A struct and an enum with the same name in one module is a duplicate-declaration error.
+    A value and an enum may share a name only across scopes (a local hiding a top-level
+    enum); two top-level declarations of one name are still an error.
+  * Field assignment `o.Red = 2` and `o.Red += 1` work (as does `a[i] += 1`).
 
 For an implementation of a protocol, the first type is the protocol and the
 type after `for` is the implementing type. For example:

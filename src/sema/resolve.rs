@@ -116,6 +116,28 @@ impl Resolver {
             self.enter_module(idx, &current);
             let file = current.path.display().to_string();
             let in_file = |e: SemaError| if idx == entry_idx { e } else { e.in_file(file.clone()) };
+            // A top-level `const` is a global only when its value is a literal. In an entry
+            // module without `main` the statements are `main`'s body, so anything goes there.
+            let body_is_main = idx == entry_idx
+                && !current
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, Item::Decl(Decl::Fn(f)) if f.name == "main"));
+            if !body_is_main {
+                for item in &current.items {
+                    if let Item::Stmt(Stmt::Const { name, init, span, .. }) = item {
+                        if !matches!(init, Expr::Literal(..)) {
+                            return Err(in_file(SemaError::custom(
+                                format!(
+                                    "The value of top-level const '{name}' must be a literal; \
+                                     build records and arrays inside a function"
+                                ),
+                                *span,
+                            )));
+                        }
+                    }
+                }
+            }
             for item in &current.items {
                 match item {
                     Item::Decl(Decl::Fn(f)) => {
@@ -788,10 +810,13 @@ impl Resolver {
                 // Check if base is a dotted path (e.g. std.io.println, m.f or Color.Red)
                 if let Some(parts) = self.collect_dotted_path(base, field) {
                     // A local variable hides a module or type of the same name.
-                    let first_is_variable = matches!(
-                        self.scopes.resolve(&parts[0], *span),
-                        Ok(ResolvedVar::Local { .. } | ResolvedVar::Upvalue { .. })
-                    );
+                    // (`Color:Red` always means the enum, whatever values are named `Color`.)
+                    let is_variant_form = parts.last().is_some_and(|p| p.starts_with(':'));
+                    let first_is_variable = !is_variant_form
+                        && matches!(
+                            self.scopes.resolve(&parts[0], *span),
+                            Ok(ResolvedVar::Local { .. } | ResolvedVar::Upvalue { .. })
+                        );
                     if !first_is_variable {
                         if let Some(resolved) = self.resolve_qualified(&parts, *span)? {
                             self.var_resolutions.insert(*span, resolved);

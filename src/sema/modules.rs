@@ -36,13 +36,18 @@ pub enum VariantPathError {
     Ambiguous(Vec<String>),
 }
 
+/// `(Red:Blue)` reads as the variant `Red:Blue`; a record key needs a space.
+const RECORD_HINT: &str = " (for a record key, put a space after the colon: `(Red: value)`)";
+
 impl VariantPathError {
     pub fn message(&self, variant: &str) -> String {
         match self {
             VariantPathError::NotInScope(name) => {
-                format!("'{}' is not an enum or a module in scope", name)
+                format!("'{}' is not an enum or a module in scope{}", name, RECORD_HINT)
             }
-            VariantPathError::NotEnum(name) => format!("'{}' is not an enum", name),
+            VariantPathError::NotEnum(name) => {
+                format!("'{}' is not an enum{}", name, RECORD_HINT)
+            }
             VariantPathError::NoVariant(name) => {
                 format!("Enum '{}' has no variant '{}'", name, variant)
             }

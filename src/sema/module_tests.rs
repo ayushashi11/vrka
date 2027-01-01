@@ -429,3 +429,118 @@ fn bad_qualified_variants_are_errors() {
     let error = compile_error(&[geo, ("main.mesh", "import \"geo\"\nfn f(c: geo.Color) -> Int:\n    return match c:\n        geo.Color:Nope => 1\n        _ => 2\nfn main() -> Int:\n    return 0\n")]);
     assert!(error.contains("no variant 'Nope'"), "{error}");
 }
+
+// ── `Name:Variant` next to fields, records, values and annotations ──────────────────────
+
+#[test]
+fn capitalised_fields_and_record_keys_are_not_variants() {
+    // struct Color with a field Red; field reads, a record with capitalised keys and
+    // values, shorthand keys, and annotations with a space after the colon.
+    let value = run_project(&[(
+        "main.mesh",
+        "const Blue = 4\nstruct Color:\n    Red: Int\n    Green: Int\nfn red(c: Color) -> Int:\n    return c.Red\nfn main() -> Int:\n    let c = Color(1, 2)\n    let r = (Red: Blue, Green: 3)\n    let t = match r:\n        (Red:, Green:) => Red * 10 + Green\n    return red(c) * 1000 + r.Red * 100 + t\n",
+    )]);
+    assert_eq!(value, Value::Int(1000 + 400 + 43));
+}
+
+#[test]
+fn record_patterns_with_capitalised_keys() {
+    let value = run_project(&[(
+        "main.mesh",
+        "fn main() -> Int:\n    let r = (Red: 1, Green: 2)\n    let a = match r:\n        (Red: x, Green: y) => x * 10 + y\n    let b = match r:\n        (Red:, Green:) => Red + Green\n    return a * 100 + b\n",
+    )]);
+    assert_eq!(value, Value::Int(1203));
+}
+
+#[test]
+fn record_value_may_be_a_qualified_variant() {
+    let value = run_project(&[(
+        "main.mesh",
+        "enum Color:\n    Red\n    Green\nstruct Color2:\n    Red: Int\nfn main() -> Int:\n    let r = (Red: Color:Green)\n    let s = Color2(5)\n    return match r:\n        (Red: Color:Green) => s.Red\n        _ => 0\n",
+    )]);
+    assert_eq!(value, Value::Int(5));
+}
+
+#[test]
+fn record_key_without_a_space_is_read_as_a_variant_and_says_so() {
+    let error = compile_error(&[(
+        "main.mesh",
+        "const Blue = 4\nfn main() -> Int:\n    let r = (Red:Blue)\n    return 0\n",
+    )]);
+    assert!(error.contains("'Red' is not an enum") && error.contains("space after the colon"), "{error}");
+}
+
+#[test]
+fn struct_and_enum_with_one_name_in_a_module_is_an_error() {
+    let error = compile_error(&[(
+        "main.mesh",
+        "struct Color:\n    Red: Int\nenum Color:\n    Red\nfn main() -> Int:\n    return 0\n",
+    )]);
+    assert!(error.contains("Duplicate declaration of 'Color'"), "{error}");
+}
+
+#[test]
+fn value_named_like_an_enum_shadows_it_for_dot_not_for_colon() {
+    let value = run_project(&[(
+        "main.mesh",
+        "enum Color:\n    Red\n    Green\nfn pick(Color) -> Int:\n    return Color.Red\nfn main() -> Int:\n    let Color = (Red: 8, Green: 1)\n    let v = Color:Green\n    let n = match v:\n        :Green => Color.Red\n        _ => 0\n    return n * 10 + pick((Red: 2))\n",
+    )]);
+    assert_eq!(value, Value::Int(82));
+}
+
+#[test]
+fn dot_on_an_enum_without_a_shadowing_value_is_an_error() {
+    let error = compile_error(&[(
+        "main.mesh",
+        "enum Color:\n    Red\nfn main() -> Int:\n    let c = Color.Red\n    return 0\n",
+    )]);
+    assert!(error.contains("written with a colon: Color:Red"), "{error}");
+}
+
+#[test]
+fn fields_of_a_value_can_be_assigned() {
+    let value = run_project(&[(
+        "main.mesh",
+        "enum Color:\n    Red\nfn main() -> Int:\n    let Color = (Red: 1, Green: 2)\n    Color.Red = 5\n    Color.Green += 10\n    return Color.Red * 100 + Color.Green\n",
+    )]);
+    assert_eq!(value, Value::Int(512));
+}
+
+#[test]
+fn local_value_shadows_a_namespace_for_dot_but_not_for_variants() {
+    let value = run_project(&[
+        ("geo.mesh", "enum Shade:\n    Red\n    Blue\n"),
+        (
+            "main.mesh",
+            "import \"geo\"\nfn main() -> Int:\n    let geo = (Color: (Red: 3))\n    let s = geo.Shade:Blue\n    return match s:\n        :Blue => geo.Color.Red\n        _ => 0\n",
+        ),
+    ]);
+    assert_eq!(value, Value::Int(3));
+}
+
+#[test]
+fn enum_in_a_namespace_is_reached_with_a_colon_and_its_dot_form_is_an_error() {
+    let error = compile_error(&[
+        ("geo.mesh", "enum Color:\n    Red\n"),
+        ("main.mesh", "import \"geo\"\nfn main() -> Int:\n    let c = geo.Color.Red\n    return 0\n"),
+    ]);
+    assert!(error.contains("written with a colon"), "{error}");
+}
+
+#[test]
+fn augmented_assignment_reaches_fields_and_elements() {
+    let value = run_project(&[(
+        "main.mesh",
+        "fn main() -> Int:\n    let p = (x: 1, y: 2)\n    p.y += 10\n    p.x *= 7\n    let a = [1, 2, 3]\n    a[1] += 5\n    return p.x * 1000 + p.y * 10 + a[1]\n",
+    )]);
+    assert_eq!(value, Value::Int(7000 + 120 + 7));
+}
+
+#[test]
+fn top_level_const_must_be_a_literal_when_main_exists() {
+    let error = compile_error(&[(
+        "main.mesh",
+        "const Color = (Red: 7)\nfn main() -> Int:\n    return Color.Red\n",
+    )]);
+    assert!(error.contains("top-level const 'Color' must be a literal"), "{error}");
+}
