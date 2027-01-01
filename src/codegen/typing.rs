@@ -1098,6 +1098,21 @@ mod tests {
     }
 
     #[test]
+    fn a_function_passed_as_a_value_is_called_by_every_engine() {
+        // Calling a function value is the indirect call that used to trip a debug-only check in Cranelift
+        // (the block of the refused call was left open), and the prelude's Option and Result use it too.
+        let source = r#"
+            fn twice(f, x: Int) -> Int:
+                return f(f(x))
+            fn inc(n: Int) -> Int:
+                return n + 1
+            fn main() -> Int:
+                return twice(inc, 5)
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(7)));
+    }
+
+    #[test]
     fn a_receive_in_a_loop_takes_each_kind_in_turn() {
         let source = r#"
             fn worker(parent: Int):
