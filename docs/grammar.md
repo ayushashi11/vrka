@@ -146,8 +146,31 @@ protocol-member ::= field-definition
 
 impl-definition ::= "impl" type [ "for" type ] block
 
-import-declaration ::= "import" ( dotted-name | string )
+import-declaration ::= "import" module-name [ "as" identifier ]
+                     | "from" module-name "import" ( "*" | import-name { "," import-name } )
+module-name         ::= dotted-name | string
+import-name         ::= identifier [ "as" identifier ]
 ```
+
+### Modules
+
+A module is a file. It is loaded once, however many modules import it, and import
+cycles are an error (the message names the chain). `import "x"` and `import foo.bar`
+look for `x.mesh`, `x.ion`, `x/mod.mesh`, `x/mod.ion` (`foo/bar...`) next to the
+importing file, then in `MESH_PATH`, then in the current directory. `import std.io`
+names a namespace of the compiler.
+
+* `import m` binds the namespace `m` (for `import foo.bar`, `bar`; `import m as n`
+  binds `n`): `m.f()`, `m.Type`, `m.Color.Red`.
+* `from m import a, T as U` binds those definitions by name; `from m import *` binds all
+  of them. A name two `*` imports both provide is an error where it is used.
+* Everything a module defines is visible to its importers (there is no `pub` yet), but
+  what a module imports is not.
+* A name defined twice in a module, or imported twice (or imported and defined), is an
+  error. The prelude is imported into every module with the lowest priority, so a module
+  can define its own `Result` or `to_string`.
+* Enum variants are reached as `Color.Red`. A bare `:Red` means the enum that has that
+  variant in the module's scope; where more than one does, prefer `Color.Red`.
 
 For an implementation of a protocol, the first type is the protocol and the
 type after `for` is the implementing type. For example:
