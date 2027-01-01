@@ -63,7 +63,7 @@ fn module_internal_calls_use_the_own_module() {
         ("b2.mesh", "fn helper() -> Int:\n    return 2\nfn use_b() -> Int:\n    return helper()\n"),
         (
             "main.mesh",
-            "import (use_a:) from a2\nimport (use_b:) from b2\nfn main() -> Int:\n    return use_a() * 10 + use_b()\n",
+            "import (use_a:) from \"a2\"\nimport (use_b:) from \"b2\"\nfn main() -> Int:\n    return use_a() * 10 + use_b()\n",
         ),
     ]);
     assert_eq!(value, Value::Int(12));
@@ -117,7 +117,7 @@ fn shared_variant_names_match_in_arms() {
         ("b.mesh", SHADE),
         (
             "main.mesh",
-            "import (Color:) from a\nimport (Shade:) from b\nfn color(c: Color) -> Int:\n    return match c:\n        :Red => 5\n        :Green => 6\nfn shade(s: Shade) -> Int:\n    return match s:\n        :Red => 7\n        :Blue => 8\nfn main() -> Int:\n    return color(Color.Green) * 100 + shade(Shade.Red)\n",
+            "import (Color:) from \"a\"\nimport (Shade:) from \"b\"\nfn color(c: Color) -> Int:\n    return match c:\n        :Red => 5\n        :Green => 6\nfn shade(s: Shade) -> Int:\n    return match s:\n        :Red => 7\n        :Blue => 8\nfn main() -> Int:\n    return color(Color.Green) * 100 + shade(Shade.Red)\n",
         ),
     ]);
     assert_eq!(value, Value::Int(607));
@@ -129,7 +129,7 @@ fn user_enum_result_does_not_break_the_prelude() {
         ("mod_result.mesh", "enum Result:\n    Good\n    Bad\n"),
         (
             "main.mesh",
-            "import (Result:) from mod_result\nfn main() -> Int:\n    let r = :ok(5)\n    let own = Result.Good\n    return r.unwrap_or(0)\n",
+            "import (Result:) from \"mod_result\"\nfn main() -> Int:\n    let r = :ok(5)\n    let own = Result.Good\n    return r.unwrap_or(0)\n",
         ),
     ]);
     assert_eq!(value, Value::Int(5));
@@ -228,7 +228,7 @@ fn dotted_file_import_binds_the_last_name() {
         foo,
         (
             "main.mesh",
-            "import foo.bar as b\nimport (barfn: f) from foo.bar\nfn main() -> Int:\n    return b.barfn() * 10 + f()\n",
+            "import foo.bar as b\nimport (barfn: f) from \"foo/bar\"\nfn main() -> Int:\n    return b.barfn() * 10 + f()\n",
         ),
     ]);
     assert_eq!(value, Value::Int(55));
@@ -250,12 +250,12 @@ fn duplicate_names_are_errors() {
     let error = compile_error(&[
         a,
         b,
-        ("main.mesh", "import (f:) from a\nimport (f:) from b\nfn main() -> Int:\n    return f()\n"),
+        ("main.mesh", "import (f:) from \"a\"\nimport (f:) from \"b\"\nfn main() -> Int:\n    return f()\n"),
     ]);
     assert!(error.contains("'f'"), "{error}");
     let error = compile_error(&[
         a,
-        ("main.mesh", "import (f:) from a\nfn f() -> Int:\n    return 3\nfn main() -> Int:\n    return f()\n"),
+        ("main.mesh", "import (f:) from \"a\"\nfn f() -> Int:\n    return 3\nfn main() -> Int:\n    return f()\n"),
     ]);
     assert!(error.contains("'f'"), "{error}");
     let error = compile_error(&[
@@ -271,7 +271,7 @@ fn destructuring_import_binds_shorthand_and_renamed_names() {
         ("maths.mesh", "fn sqrt(x: Int) -> Int:\n    return x - 1\nfn twice(x: Int) -> Int:\n    return x * 2\n"),
         (
             "main.mesh",
-            "import (sqrt:, twice: dbl) from maths\nfn main() -> Int:\n    return sqrt(10) * 100 + dbl(4)\n",
+            "import (sqrt:, twice: dbl) from \"maths\"\nfn main() -> Int:\n    return sqrt(10) * 100 + dbl(4)\n",
         ),
         ("m2.mesh", "import (sqrt:) from \"maths\"\nfn main() -> Int:\n    return sqrt(3)\n"),
     ]);
@@ -287,7 +287,7 @@ fn destructuring_import_of_a_struct_enum_and_const() {
         ),
         (
             "main.mesh",
-            "import (Vec2: Vec, Kind:, SIDES:) from shapes\nfn norm(v: Vec) -> Int:\n    return v.x + v.y\nfn main() -> Int:\n    let k = Kind.Square\n    return norm(Vec(1, 2)) * 10 + SIDES + k.sides()\n",
+            "import (Vec2: Vec, Kind:, SIDES:) from \"shapes\"\nfn norm(v: Vec) -> Int:\n    return v.x + v.y\nfn main() -> Int:\n    let k = Kind.Square\n    return norm(Vec(1, 2)) * 10 + SIDES + k.sides()\n",
         ),
     ]);
     assert_eq!(value, Value::Int(34));
@@ -297,7 +297,7 @@ fn destructuring_import_of_a_struct_enum_and_const() {
 fn destructuring_import_of_a_missing_key_names_module_and_key() {
     let error = compile_error(&[
         ("maths.mesh", "fn sqrt(x: Int) -> Int:\n    return x\n"),
-        ("main.mesh", "import (cbrt:) from maths\nfn main() -> Int:\n    return 0\n"),
+        ("main.mesh", "import (cbrt:) from \"maths\"\nfn main() -> Int:\n    return 0\n"),
     ]);
     assert!(error.contains("maths.mesh") && error.contains("cbrt"), "{error}");
 }
@@ -306,7 +306,7 @@ fn destructuring_import_of_a_missing_key_names_module_and_key() {
 fn destructuring_import_accepts_only_names() {
     let error = compile_error(&[
         ("maths.mesh", "fn sqrt(x: Int) -> Int:\n    return x\n"),
-        ("main.mesh", "import (sqrt: 3) from maths\nfn main() -> Int:\n    return 0\n"),
+        ("main.mesh", "import (sqrt: 3) from \"maths\"\nfn main() -> Int:\n    return 0\n"),
     ]);
     assert!(error.contains("names") || error.contains("Expected"), "{error}");
 }
@@ -322,4 +322,18 @@ fn constants_of_different_modules_do_not_clash() {
         ),
     ]);
     assert_eq!(value, Value::Int(112));
+}
+
+#[test]
+fn from_takes_a_string_or_a_std_namespace() {
+    let value = run_project(&[(
+        "main.mesh",
+        "import (println:) from std.io\nfn main() -> Int:\n    println(\"hi\")\n    return 2\n",
+    )]);
+    assert_eq!(value, Value::Int(2));
+    let error = compile_error(&[
+        ("maths.mesh", "fn sqrt(x: Int) -> Int:\n    return x\n"),
+        ("main.mesh", "import (sqrt:) from maths\nfn main() -> Int:\n    return 0\n"),
+    ]);
+    assert!(error.contains("as a string"), "{error}");
 }

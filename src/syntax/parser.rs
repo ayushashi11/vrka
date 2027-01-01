@@ -495,6 +495,12 @@ impl<'a> Parser<'a> {
         }
         self.advance();
         let (target, end_span) = self.parse_import_target()?;
+        if let ImportTarget::Ident(name) = &target {
+            return Err(ParseError::new(
+                format!("Write the module after 'from' as a string: from \"{}\"", name),
+                end_span,
+            ));
+        }
         if self.check(&TokenKind::Semicolon) {
             self.advance();
         }

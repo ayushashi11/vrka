@@ -147,8 +147,9 @@ protocol-member ::= field-definition
 impl-definition ::= "impl" type [ "for" type ] block
 
 import-declaration ::= "import" module-name [ "as" identifier ]
-                     | "import" "(" import-key { "," import-key } ")" "from" module-name
+                     | "import" "(" import-key { "," import-key } ")" "from" ( string | std-namespace )
 module-name         ::= dotted-name | string
+std-namespace       ::= dotted-name   (* such as std.io *)
 import-key          ::= identifier ":" [ identifier ]
 ```
 
@@ -162,7 +163,7 @@ names a namespace of the compiler.
 
 * `import m` binds the namespace `m` (for `import foo.bar`, `bar`; `import m as n`
   binds `n`): `m.f()`, `m.Type`, `m.Color.Red`.
-* `import (sqrt:, Vec2: Vec) from maths` destructures like a record pattern: `sqrt:` binds
+* `import (sqrt:, Vec2: Vec) from "util/math"` destructures like a record pattern: `sqrt:` binds
   `sqrt`, `Vec2: Vec` binds `Vec` to maths' `Vec2`. A key may name a function, struct, enum,
   protocol or constant, and binds the value and type meaning of the name together. Only names
   can be bound; a key the module does not define is an error naming the module and the key.
