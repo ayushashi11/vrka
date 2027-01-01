@@ -1025,6 +1025,101 @@ mod tests {
     }
 
     #[test]
+    fn receive_with_arms_skips_messages_that_do_not_fit_and_keeps_them_in_order() {
+        let source = r#"
+            fn main() -> Int:
+                send(0, 1)
+                send(0, 2)
+                send(0, 3)
+                let picked = receive:
+                    3 => 30
+                let first = receive
+                let second = receive
+                return picked * 100 + first * 10 + second
+            "#;
+        // 3 is taken out of the middle of the mailbox; 1 and 2 are still there, in order.
+        assert_eq!(run_all(source), Ok(Value::Int(3012)));
+    }
+
+    #[test]
+    fn receive_with_arms_waits_for_a_message_from_another_process() {
+        let source = r#"
+            fn worker(parent: Int):
+                send(parent, 1)
+                send(parent, 2)
+                send(parent, 3)
+            fn main() -> Int:
+                spawn worker(0)
+                let two = receive:
+                    2 => 20
+                let three = receive:
+                    3 => 30
+                let one = receive
+                return two * 100 + three * 10 + one
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(2301)));
+    }
+
+    #[test]
+    fn receive_with_arms_can_match_on_the_shape_of_a_message() {
+        let source = r#"
+            fn worker(parent: Int):
+                send(parent, "noise")
+                send(parent, (kind: "reply", value: 41))
+            fn main() -> Int:
+                spawn worker(0)
+                let v = receive:
+                    (kind: "reply", value: n) => n + 1
+                let rest = receive
+                if rest == "noise":
+                    return v
+                return -1
+            "#;
+        assert_eq!(run_all(source), Ok(Value::Int(42)));
+    }
+
+    #[test]
+    fn receive_with_an_after_arm_runs_it_when_nothing_fits_in_time() {
+        let source = r#"
+            fn main() -> Int:
+                send(0, 1)
+                let a = receive:
+                    9 => 9
+                    after 30 => -1
+                let kept = receive
+                let b = receive:
+                    1 => 100
+                    after 30 => -2
+                return a * 1000 + kept
+            "#;
+        // The 1 stays in the mailbox while the receive times out, and the next `receive` takes it.
+        // After that the mailbox is empty, so the last receive times out too (b is -2, unused).
+        assert_eq!(run_all(source), Ok(Value::Int(-999)));
+    }
+
+    #[test]
+    fn a_receive_in_a_loop_takes_each_kind_in_turn() {
+        let source = r#"
+            fn worker(parent: Int):
+                let i = 0
+                while i < 20:
+                    send(parent, i)
+                    i = i + 1
+            fn main() -> Int:
+                spawn worker(0)
+                let odd = 0
+                let i = 1
+                while i < 20:
+                    odd = odd + receive:
+                        n => n
+                    i = i + 2
+                return odd
+            "#;
+        // Takes whatever comes first 10 times: 0 + 1 + ... + 9 = 45.
+        assert_eq!(run_all(source), Ok(Value::Int(45)));
+    }
+
+    #[test]
     fn a_normal_array_is_copied_to_another_process() {
         let source = r#"
             fn worker(items: [Int]):
