@@ -603,10 +603,17 @@ impl<'a> SsaBuilder<'a> {
         let snap = self.call_builtin("cell_get", vec![cell], span);
         let new = self.apply_shared_edit(snap, &steps, op, rhs, span);
         let stored = self.call_builtin("cell_swap_if", vec![cell, snap, new], span);
+        // Lost: if another writer changed the value, run again at once (it made progress). If the
+        // cell is held by an `exclusive` writer, park until it is released instead of spinning.
+        let waiting = self.new_block("cas_wait");
+        self.var_defs.insert(waiting, self.var_defs[&before].clone());
         self.current_func.block_mut(retry).terminator =
-            SsaTerminator::Branch { cond: stored, then_bb: done, else_bb: retry, span };
+            SsaTerminator::Branch { cond: stored, then_bb: done, else_bb: waiting, span };
         self.current_func.block_mut(done).predecessors.push(retry);
-        self.current_func.block_mut(retry).predecessors.push(retry);
+        self.current_func.block_mut(waiting).predecessors.push(retry);
+        self.current_bb = waiting;
+        self.call_builtin("cell_wait_free", vec![cell], span);
+        self.goto(waiting, retry, span);
         self.current_bb = done;
         true
     }

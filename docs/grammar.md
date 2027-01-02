@@ -271,7 +271,8 @@ names a namespace of the compiler.
     (it does not spin) and a holder that dies releases it. A plain change never waits; it only
     loses the race and runs again, but it is also not held back by a slow holder.
   * A `shared static` can't hold a function, a handle or a shared array or struct.
-  * Functions that use `shared static` or signals run in the interpreter, also with `--native`.
+  * These work with `--native` too: native code asks the VM for each step, and a step that has to
+    wait parks the process and runs again when it wakes.
 * Signals (built-ins): `let s = signal()`; `signal_fire(s)` or `signal_fire(s, v)` wakes the
   oldest process waiting on `s` and nobody else, and gives whether anyone was waiting (a firing
   with nobody waiting is lost). `let c = signal_wait(s)` waits to be woken and gives a claim;

@@ -196,6 +196,13 @@ impl Builtins {
             doc: "Internal: take the writer's hold on a cell, waiting if it is held",
         });
         self.register(BuiltinFn {
+            name: "cell_wait_free",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "Internal: park until a cell is no longer held by an `exclusive` writer",
+        });
+        self.register(BuiltinFn {
             name: "cell_read",
             param_types: vec![],
             is_variadic: true,

@@ -698,3 +698,44 @@ fn a_claim_dropped_without_done_passes_the_firing_to_the_next_waiter() {
     let value = run_project(&[("main.mesh", source)]);
     assert_eq!(value, Value::Int(2));
 }
+
+/// Every function of the program runs as native code: none is listed as interpreted.
+fn assert_all_native(source: &str) {
+    use vmm::vm::IonVM;
+    let (dir, result) = project(&[("main.mesh", source)]);
+    let bytecode = result.unwrap_or_else(|e| panic!("does not compile: {}", e));
+    let vm = IonVM::new_native(bytecode).unwrap_or_else(|_| panic!("vm init"));
+    let program = vm.scheduler.native.as_ref().expect("native program");
+    let skipped: Vec<_> = program.skipped().into_iter().filter(|(_, reason)| reason != "is built in").collect();
+    let count = program.native_count();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(count >= 2, "only {count} native functions");
+    assert!(skipped.is_empty(), "interpreted, not native: {skipped:?}");
+}
+
+#[test]
+fn shared_statics_exclusive_updates_and_signals_run_as_native_code() {
+    assert_all_native("shared static Counter = (n: 0, by: [0, 0])\nfn worker(me: Int):\n    Counter.n += 1\n    Counter.by[me] += 1\n    exclusive Counter.n += 1\n    send(0, 1)\nfn main() -> Int:\n    spawn worker(0)\n    return receive() + Counter.n\n");
+    assert_all_native("fn worker(s):\n    let claim = signal_wait(s)\n    let v = claim_value(claim)\n    claim_done(claim)\n    send(0, v)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    return receive()\n");
+}
+
+#[test]
+fn plain_and_exclusive_writers_mixed_lose_no_update_and_nobody_spins() {
+    let source = "shared static C = (n: 0)\nfn plain():\n    let i = 0\n    while i < 30:\n        C.n += 1\n        i = i + 1\n    send(0, 1)\nfn locked():\n    let i = 0\n    while i < 30:\n        exclusive C.n += 1\n        i = i + 1\n    send(0, 1)\nfn main() -> Int:\n    spawn plain()\n    spawn plain()\n    spawn locked()\n    spawn locked()\n    let k = 0\n    while k < 4:\n        receive()\n        k = k + 1\n    return C.n\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(120));
+    assert_all_native(source);
+}
+
+#[test]
+fn shared_statics_and_signals_survive_a_collection_at_every_allocation() {
+    // The checking engine collects at every allocation and checks every address, so a cell, a
+    // guard or a claim that the collector lost or moved wrongly shows up.
+    use vmm::vm::IonVM;
+    let source = "shared static C = (n: 0, xs: [1, 2, 3])\nfn worker(s):\n    let claim = signal_wait(s)\n    claim_done(claim)\n    C.xs[0] += 1\n    exclusive C.n += 1\n    send(0, claim_value(claim))\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(s, 5)\n    return receive() * 100 + C.n * 10 + C.xs[0]\n";
+    let (dir, result) = project(&[("main.mesh", source)]);
+    let bytecode = result.unwrap_or_else(|e| panic!("does not compile: {}", e));
+    let mut vm = IonVM::new_native_checked(bytecode).unwrap_or_else(|_| panic!("vm init"));
+    vm.run().expect("vm run");
+    assert_eq!(vm.entrypoint_return().unwrap(), Value::Int(512));
+    let _ = std::fs::remove_dir_all(&dir);
+}
