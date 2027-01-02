@@ -247,9 +247,19 @@ names a namespace of the compiler.
     (`-5` too), records, arrays, tuples and statics declared earlier in the module or in a
     module it imports. Calls, operators and anything else are errors.
   * Other modules read it as `geo.Origin.x`, or by name after `import (Origin:) from "geo"`.
-  * It is immutable: `Origin.x = 1`, `Origin.x += 1`, `Pts[0] = 1` and `geo.Origin.x = 1` are
-    compile errors. Each use builds its own copy of the value, so `let p = Origin` gives a
-    record that can be changed without affecting `Origin`.
+  * It can be changed: `Origin.x = 1`, `Origin.x += 1` and `Pts[0] = 1` are fine. Each process has
+    its own instance, a deep copy of a frozen template that start-up code builds once. The copy is
+    made the first time the process reads the static and kept, so a change lasts for the rest of
+    that process and no other process sees it. `let p = Origin` makes `p` that same instance.
+    Sharing one across processes is `shared static`, a later step.
+  * `static const Origin = (x: 0, y: 0)` is the frozen value itself, one for every process:
+    reading it copies nothing. Changing it (`Origin.x = 1`, or through a `let`) is a compile error
+    or, at run time, ends the process with "can't change a frozen value". `thaw(Origin)` gives a
+    copy that can change, and `is_frozen(x)` asks.
+  * On `--native` a frozen value comes into native code as a copy that can change (nothing is
+    shared across the boundary), so the run-time refusal is the interpreter's. A plain `static`
+    is one instance for each native run of a process; interpreted and native code in one process
+    don't share it yet.
   * A plain `const` holding a record or array is an error when the module has `main`; use
     `static`. (In a module without `main` the top-level statements are `main`'s body, where
     any `const` is a local.)
