@@ -262,14 +262,17 @@ names a namespace of the compiler.
     don't share it yet.
   * `shared static Cfg = (port: 8080, names: [1, 2])` is one value for every process, in a cell.
     Reading `Cfg` (or `Cfg.port`) is a snapshot: a frozen value, so it never changes under you.
-    `Cfg.port = 9`, `Cfg.port += 1`, `Cfg.names[0] = 7` and `Cfg = (...)` make a private copy of
-    the snapshot, change it and store it only if the cell still holds that snapshot (compare and
-    swap); if another process got in first, the change runs again. The right-hand side is worked
-    out once. Because the change is made on a copy of the whole value, a large shared static
-    costs a copy per change.
-  * `exclusive Cfg.port += 1` does the same change once, holding the cell: another writer waits
-    (it does not spin) and a holder that dies releases it. A plain change never waits; it only
-    loses the race and runs again, but it is also not held back by a slow holder.
+  * Changing it, `Cfg.port = 9`, `Cfg.port += 1`, `Cfg.names[0] = 7` or `Cfg = (...)`, takes the
+    cell for the length of the edit: the right-hand side and the indexes are worked out first,
+    then the cell is taken, copied, changed and released. A writer that finds the cell held
+    parks (it does not spin) and is woken when it is released, and a holder that dies releases
+    it. `exclusive Cfg.port += 1` says the same thing in full. Because nothing else runs while
+    the cell is held, and no other cell is taken, two shared statics can't deadlock each other.
+  * `optimistic Cfg.port += 1` is the lock-free way: the change is made on a copy of a snapshot
+    and stored only if the cell still holds that snapshot (compare and swap); if another writer
+    got in first, it runs again at once. It never waits for a holder to finish, but it doesn't
+    get in while a default writer holds the cell: it parks like any writer. It copies the whole
+    value for every try, so it costs more than the default under contention.
   * A `shared static` can't hold a function, a handle or a shared array or struct.
   * These work with `--native` too: native code asks the VM for each step, and a step that has to
     wait parks the process and runs again when it wakes.

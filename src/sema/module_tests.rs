@@ -668,7 +668,7 @@ fn a_shared_static_is_one_value_every_process_sees() {
 }
 
 #[test]
-fn no_update_to_a_shared_static_is_lost_under_contention() {
+fn no_default_update_to_a_shared_static_is_lost_under_contention() {
     let worker = "fn worker(me: Int):\n    let i = 0\n    while i < 40:\n        Counter.n += 1\n        Counter.by[me] += 1\n        i = i + 1\n    send(0, 1)\n";
     let main = "fn main() -> Int:\n    spawn worker(0)\n    spawn worker(1)\n    spawn worker(2)\n    spawn worker(3)\n    let k = 0\n    while k < 4:\n        receive()\n        k = k + 1\n    return Counter.n * 1000 + Counter.by[0] + Counter.by[1] + Counter.by[2] + Counter.by[3]\n";
     let source = format!("shared static Counter = (n: 0, by: [0, 0, 0, 0])\n{worker}{main}");
@@ -677,7 +677,7 @@ fn no_update_to_a_shared_static_is_lost_under_contention() {
 }
 
 #[test]
-fn an_exclusive_update_waits_for_the_holder_and_loses_nothing() {
+fn an_explicit_exclusive_update_is_the_default_one() {
     let source = "shared static Counter = (n: 0)\nfn worker():\n    let i = 0\n    while i < 40:\n        exclusive Counter.n += 1\n        i = i + 1\n    send(0, 1)\nfn main() -> Int:\n    spawn worker()\n    spawn worker()\n    spawn worker()\n    let k = 0\n    while k < 3:\n        receive()\n        k = k + 1\n    return Counter.n\n";
     let value = run_project(&[("main.mesh", source)]);
     assert_eq!(value, Value::Int(120));
@@ -715,13 +715,13 @@ fn assert_all_native(source: &str) {
 
 #[test]
 fn shared_statics_exclusive_updates_and_signals_run_as_native_code() {
-    assert_all_native("shared static Counter = (n: 0, by: [0, 0])\nfn worker(me: Int):\n    Counter.n += 1\n    Counter.by[me] += 1\n    exclusive Counter.n += 1\n    send(0, 1)\nfn main() -> Int:\n    spawn worker(0)\n    return receive() + Counter.n\n");
+    assert_all_native("shared static Counter = (n: 0, by: [0, 0])\nfn worker(me: Int):\n    Counter.n += 1\n    optimistic Counter.by[me] += 1\n    exclusive Counter.n += 1\n    send(0, 1)\nfn main() -> Int:\n    spawn worker(0)\n    return receive() + Counter.n\n");
     assert_all_native("fn worker(s):\n    let claim = signal_wait(s)\n    let v = claim_value(claim)\n    claim_done(claim)\n    send(0, v)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    return receive()\n");
 }
 
 #[test]
-fn plain_and_exclusive_writers_mixed_lose_no_update_and_nobody_spins() {
-    let source = "shared static C = (n: 0)\nfn plain():\n    let i = 0\n    while i < 30:\n        C.n += 1\n        i = i + 1\n    send(0, 1)\nfn locked():\n    let i = 0\n    while i < 30:\n        exclusive C.n += 1\n        i = i + 1\n    send(0, 1)\nfn main() -> Int:\n    spawn plain()\n    spawn plain()\n    spawn locked()\n    spawn locked()\n    let k = 0\n    while k < 4:\n        receive()\n        k = k + 1\n    return C.n\n";
+fn default_and_optimistic_writers_mixed_lose_no_update_and_nobody_spins() {
+    let source = "shared static C = (n: 0)\nfn plain():\n    let i = 0\n    while i < 30:\n        optimistic C.n += 1\n        i = i + 1\n    send(0, 1)\nfn locked():\n    let i = 0\n    while i < 30:\n        C.n += 1\n        i = i + 1\n    send(0, 1)\nfn main() -> Int:\n    spawn plain()\n    spawn plain()\n    spawn locked()\n    spawn locked()\n    let k = 0\n    while k < 4:\n        receive()\n        k = k + 1\n    return C.n\n";
     assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(120));
     assert_all_native(source);
 }
@@ -783,4 +783,20 @@ fn a_program_that_is_not_stuck_is_not_reported() {
     // The worker is woken by the firing in time; a message wait alone is never reported either.
     let source = "fn worker(s):\n    let claim = signal_wait(s)\n    claim_done(claim)\n    send(0, 7)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(s)\n    return receive()\n";
     assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(7));
+}
+
+#[test]
+fn an_optimistic_update_is_a_compare_and_swap_and_loses_nothing_either() {
+    let source = "shared static Counter = (n: 0, by: [0, 0, 0, 0])\nfn worker(me: Int):\n    let i = 0\n    while i < 40:\n        optimistic Counter.n += 1\n        optimistic Counter.by[me] += 1\n        i = i + 1\n    send(0, 1)\nfn main() -> Int:\n    spawn worker(0)\n    spawn worker(1)\n    spawn worker(2)\n    spawn worker(3)\n    let k = 0\n    while k < 4:\n        receive()\n        k = k + 1\n    return Counter.n * 1000 + Counter.by[0] + Counter.by[1] + Counter.by[2] + Counter.by[3]\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(160_000 + 160));
+    assert_all_native(source);
+}
+
+#[test]
+fn the_default_update_holds_the_cell_only_for_the_edit_so_two_statics_cannot_deadlock() {
+    // Each worker changes A from a value that reads B and B from a value that reads A, in opposite
+    // orders. The right-hand sides are worked out before the hold, and the hold takes no other
+    // lock, so nobody waits for a lock while holding one.
+    let source = "shared static A = (n: 0)\nshared static B = (n: 0)\nfn one():\n    let i = 0\n    while i < 30:\n        A.n = B.n + 1\n        B.n = A.n + 1\n        i = i + 1\n    send(0, 1)\nfn two():\n    let i = 0\n    while i < 30:\n        B.n += A.n\n        A.n += B.n\n        i = i + 1\n    send(0, 1)\nfn main() -> Int:\n    spawn one()\n    spawn two()\n    receive()\n    receive()\n    return 1\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(1));
 }

@@ -634,13 +634,15 @@ impl<'a> Parser<'a> {
             }
             return Ok(stmt);
         }
-        // `exclusive X.a = v`: the same assignment, done while holding the shared static.
-        if self.check_contextual("exclusive") && matches!(self.peek().kind, TokenKind::Ident(_)) {
+        // `optimistic X.a = v`: change a shared static by compare-and-swap instead of holding it.
+        // `exclusive X.a = v` says what is already the default.
+        let optimistic_word = self.check_contextual("optimistic");
+        if (optimistic_word || self.check_contextual("exclusive")) && matches!(self.peek().kind, TokenKind::Ident(_)) {
             let word = self.advance();
             let mut stmt = self.parse_stmt()?;
             match &mut stmt {
-                Stmt::Assign { exclusive, .. } | Stmt::AugAssign { exclusive, .. } => *exclusive = true,
-                _ => return Err(ParseError::new("`exclusive` goes before an assignment", word.span)),
+                Stmt::Assign { optimistic, .. } | Stmt::AugAssign { optimistic, .. } => *optimistic = optimistic_word,
+                _ => return Err(ParseError::new("`optimistic` and `exclusive` go before an assignment", word.span)),
             }
             return Ok(stmt);
         }
@@ -759,7 +761,7 @@ impl<'a> Parser<'a> {
                     Ok(Stmt::Assign {
                         target: expr,
                         val,
-                        exclusive: false,
+                        optimistic: false,
                         span,
                     })
                 } else if let Some(op) = self.match_aug_assign_op() {
@@ -772,7 +774,7 @@ impl<'a> Parser<'a> {
                         target: expr,
                         op,
                         val,
-                        exclusive: false,
+                        optimistic: false,
                         span,
                     })
                 } else {

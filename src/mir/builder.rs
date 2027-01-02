@@ -570,12 +570,13 @@ impl<'a> SsaBuilder<'a> {
         copy
     }
 
-    /// `X.a.b = v`, `X.n += 1` and `X = v` on a `shared static` X. The change is made on a copy of
-    /// a snapshot and stored by compare-and-swap, and the whole thing runs again if another writer
-    /// got in first (so the right-hand side is worked out once, before). With `exclusive` it runs
-    /// once, holding the cell: a writer that finds it held waits, and one that dies frees it.
+    /// `X.a.b = v`, `X.n += 1` and `X = v` on a `shared static` X. By default the change runs once,
+    /// holding the cell: a writer that finds it held parks on the cell's signal, and one that dies
+    /// frees it. The right-hand side and the indexes are worked out before, so no user code and no
+    /// other lock is taken while it is held. With `optimistic` the change is made on a copy of a
+    /// snapshot and stored by compare-and-swap, and runs again if another writer got in first.
     /// `false` if the target is not a shared static.
-    fn lower_shared_assign(&mut self, target: &Expr, op: Option<BinOp>, val: &Expr, exclusive: bool, span: Span) -> bool {
+    fn lower_shared_assign(&mut self, target: &Expr, op: Option<BinOp>, val: &Expr, optimistic: bool, span: Span) -> bool {
         if !self.is_shared_target(target) {
             return false;
         }
@@ -583,7 +584,7 @@ impl<'a> SsaBuilder<'a> {
         let mut steps = Vec::new();
         let name = self.shared_path(target, &mut steps).expect("checked above");
         let key = self.str_const(&name, span);
-        if exclusive {
+        if !optimistic {
             let cell = self.call_builtin("shared_static", vec![key], span);
             let guard = self.call_builtin("cell_lock", vec![cell], span);
             let snap = self.call_builtin("cell_read", vec![guard], span);
@@ -645,8 +646,8 @@ impl<'a> SsaBuilder<'a> {
                 let val = self.lower_expr(init);
                 self.declare_var(name, val);
             }
-            Stmt::Assign { target, val, span, exclusive } => {
-                if self.lower_shared_assign(target, None, val, *exclusive, *span) {
+            Stmt::Assign { target, val, span, optimistic } => {
+                if self.lower_shared_assign(target, None, val, *optimistic, *span) {
                     return;
                 }
                 let rhs_val = self.lower_expr(val);
@@ -685,9 +686,9 @@ impl<'a> SsaBuilder<'a> {
                 op,
                 val,
                 span,
-                exclusive,
+                optimistic,
             } => {
-                if self.lower_shared_assign(target, Some(*op), val, *exclusive, *span) {
+                if self.lower_shared_assign(target, Some(*op), val, *optimistic, *span) {
                     return;
                 }
                 let rhs_val = self.lower_expr(val);
