@@ -160,6 +160,98 @@ impl Builtins {
             doc: "Internal: reads a `static const`, the one frozen value every process shares",
         });
 
+        self.register(BuiltinFn {
+            name: "shared_static_init",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Internal: the start-up code makes the cell of each `shared static` with this",
+        });
+        self.register(BuiltinFn {
+            name: "shared_static",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "Internal: the cell of a `shared static`",
+        });
+        self.register(BuiltinFn {
+            name: "cell_get",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "Internal: a snapshot of a shared cell",
+        });
+        self.register(BuiltinFn {
+            name: "cell_swap_if",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "Internal: store into a cell if it still holds the snapshot",
+        });
+        self.register(BuiltinFn {
+            name: "cell_lock",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "Internal: take the writer's hold on a cell, waiting if it is held",
+        });
+        self.register(BuiltinFn {
+            name: "cell_wait_free",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "Internal: park until a cell is no longer held by an `exclusive` writer",
+        });
+        self.register(BuiltinFn {
+            name: "cell_read",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "Internal: the value under a write hold",
+        });
+        self.register(BuiltinFn {
+            name: "cell_unlock",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Internal: store a value under a write hold and release it",
+        });
+        self.register(BuiltinFn {
+            name: "signal",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "A signal: processes wait on it with `signal_wait`; `signal_fire` wakes the oldest waiter only, and a firing with nobody waiting is lost",
+        });
+        self.register(BuiltinFn {
+            name: "signal_fire",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "`signal_fire(s)` or `signal_fire(s, v)`: wake the oldest waiter (with a frozen copy of `v`). Gives whether anyone was waiting",
+        });
+        self.register(BuiltinFn {
+            name: "signal_wait",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "`signal_wait(s)`: wait to be woken; gives a claim",
+        });
+        self.register(BuiltinFn {
+            name: "claim_value",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "The value a firing carried",
+        });
+        self.register(BuiltinFn {
+            name: "claim_done",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Say the firing is used up. A claim dropped without it passes the firing to the next waiter",
+        });
+
         // ── IonVM TCP Networking Internals ───────────────────────────────────
         self.register(BuiltinFn {
             name: "tcp_listen",

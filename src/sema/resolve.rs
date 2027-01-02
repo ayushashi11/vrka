@@ -46,6 +46,8 @@ pub struct ResolvedProgram {
     pub statics: HashMap<String, Expr>,
     /// The `static const` ones among them: read-only, and one shared frozen value.
     pub frozen_statics: std::collections::HashSet<String>,
+    /// The `shared static` ones: one cell for every process.
+    pub shared_statics: std::collections::HashSet<String>,
     pub imported_modules: Vec<Module>,
     /// The entry module, with type names replaced by their canonical names.
     pub module: Module,
@@ -59,6 +61,7 @@ pub struct Resolver {
     pub top_level_consts: HashMap<String, LitVal>,
     pub statics: HashMap<String, Expr>,
     pub frozen_statics: std::collections::HashSet<String>,
+    pub shared_statics: std::collections::HashSet<String>,
     pub loader: ModuleLoader,
     pub imported_modules: Vec<Module>,
     /// Import the prelude into every module (lowest priority). Off for bare `resolve`.
@@ -82,6 +85,7 @@ impl Resolver {
             top_level_consts: HashMap::new(),
             statics: HashMap::new(),
             frozen_statics: Default::default(),
+            shared_statics: Default::default(),
             loader,
             imported_modules: Vec::new(),
             implicit_prelude: false,
@@ -171,10 +175,11 @@ impl Resolver {
                         init,
                         is_static: true,
                         frozen,
+                        shared,
                         span,
                         ..
                     }) => {
-                        self.resolve_static(idx, name, init, *frozen, *span).map_err(&in_file)?;
+                        self.resolve_static(idx, name, init, *frozen, *shared, *span).map_err(&in_file)?;
                     }
                     Item::Stmt(stmt) if idx == entry_idx => {
                         self.resolve_stmt(stmt)?;
@@ -276,6 +281,7 @@ impl Resolver {
             top_level_consts: std::mem::take(&mut self.top_level_consts),
             statics: std::mem::take(&mut self.statics),
             frozen_statics: std::mem::take(&mut self.frozen_statics),
+            shared_statics: std::mem::take(&mut self.shared_statics),
             imported_modules: std::mem::take(&mut self.imported_modules),
             module: entry_module,
         })
@@ -351,6 +357,7 @@ impl Resolver {
         name: &str,
         init: &Expr,
         frozen: bool,
+        shared: bool,
         span: Span,
     ) -> Result<(), SemaError> {
         self.resolve_expr(init)?;
@@ -363,6 +370,9 @@ impl Resolver {
             .ok_or_else(|| SemaError::custom(format!("static '{name}' has no definition"), span))?;
         if frozen {
             self.frozen_statics.insert(compiled.clone());
+        }
+        if shared {
+            self.shared_statics.insert(compiled.clone());
         }
         self.statics.insert(compiled, init.clone());
         Ok(())
@@ -781,7 +791,7 @@ impl Resolver {
                     },
                 );
             }
-            Stmt::Assign { target, val, span } => {
+            Stmt::Assign { target, val, span, .. } => {
                 self.resolve_expr(val)?;
                 self.check_and_resolve_assignment(target, *span)?;
             }
@@ -835,6 +845,8 @@ impl Resolver {
                             }
                         }
                     }
+                    // A `shared static` can be replaced whole: one compare-and-swap.
+                    ResolvedVar::Global { name: compiled, .. } if self.shared_statics.contains(compiled) => {}
                     ResolvedVar::Global { .. } => {
                         return Err(SemaError::assign_constant(name, assign_span));
                     }

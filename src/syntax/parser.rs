@@ -622,6 +622,28 @@ impl<'a> Parser<'a> {
     // ── Statements ──────────────────────────────────────────────────────────
 
     pub fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        // `shared static X = ...`: `shared` is a word of its own, not a keyword.
+        if self.check_contextual("shared") && self.peek_check(&TokenKind::Static) {
+            self.advance();
+            let mut stmt = self.parse_stmt()?;
+            if let Stmt::Const { shared, frozen, span, .. } = &mut stmt {
+                if *frozen {
+                    return Err(ParseError::new("a `static const` is frozen; it can't also be `shared`", *span));
+                }
+                *shared = true;
+            }
+            return Ok(stmt);
+        }
+        // `exclusive X.a = v`: the same assignment, done while holding the shared static.
+        if self.check_contextual("exclusive") && matches!(self.peek().kind, TokenKind::Ident(_)) {
+            let word = self.advance();
+            let mut stmt = self.parse_stmt()?;
+            match &mut stmt {
+                Stmt::Assign { exclusive, .. } | Stmt::AugAssign { exclusive, .. } => *exclusive = true,
+                _ => return Err(ParseError::new("`exclusive` goes before an assignment", word.span)),
+            }
+            return Ok(stmt);
+        }
         match &self.current.kind {
             TokenKind::Let => {
                 let kw = self.advance();
@@ -666,6 +688,7 @@ impl<'a> Parser<'a> {
                     init,
                     is_static,
                     frozen,
+                    shared: false,
                     span,
                 })
             }
@@ -736,6 +759,7 @@ impl<'a> Parser<'a> {
                     Ok(Stmt::Assign {
                         target: expr,
                         val,
+                        exclusive: false,
                         span,
                     })
                 } else if let Some(op) = self.match_aug_assign_op() {
@@ -748,6 +772,7 @@ impl<'a> Parser<'a> {
                         target: expr,
                         op,
                         val,
+                        exclusive: false,
                         span,
                     })
                 } else {
