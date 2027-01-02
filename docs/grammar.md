@@ -294,8 +294,14 @@ names a namespace of the compiler.
     puts the process on the waiters of `sig` before it looks at `cond`, so a firing in between is
     not missed, and then parks until it is woken; a wake that finds `cond` false gives the firing to
     the next waiter and starts again. It never spins. `cond` is evaluated twice per round, so it must
-    not have effects. The block is not atomic with the check: wait for a state with it, and do not
-    use it to take a share of a state that other waiters take too. On a closed signal whose
+    not have effects. If `cond` reads `shared static`s, the check and the block are one step: those
+    statics are held (locked in name order) from before the check to the end of the block, and let
+    go while the process parks. So `wait sig until Permits.free > 0: Permits.free -= 1` takes a
+    permit and two users can never both take the last one. Because of the hold, such a block may
+    not `receive`, `spawn`, wait, `return`, `break` or `continue`, or change a shared static that is
+    not in the condition (the compiler says so); a function it calls must not change a held static
+    either, or the process waits for itself. A condition that reads no shared static has no hold.
+    On a closed signal whose
     condition is false, the process ends with an error. The built-ins under it are
     `signal_enlist(sig)` (gives a ticket), `ticket_wait(t)`, `ticket_cancel(t)`, `claim_release(c)`
     and `claim_closed(c)`.

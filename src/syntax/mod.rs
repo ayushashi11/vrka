@@ -6,6 +6,7 @@ pub mod lexer;
 pub mod parser;
 pub mod service;
 pub mod token;
+pub mod walk;
 
 use std::path::PathBuf;
 

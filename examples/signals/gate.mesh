@@ -3,8 +3,7 @@
 # a worker that arrives after the gate opened sees it at once). `wait ... until` enlists before it
 # looks, so no firing is missed, and nobody spins.
 #
-# A `wait ... until` body is not atomic with its check, so the body must not depend on the
-# condition still holding; use it to wait for a state, not to take a share of one.
+# The condition reads a shared static, so the check and the block are one step.
 shared static Gate = (open: 0, started: 0)
 
 fn worker(sig):

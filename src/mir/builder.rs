@@ -34,6 +34,9 @@ pub struct SsaBuilder<'a> {
     pub env_cache: HashMap<Vec<ValueId>, ValueId>,
     /// Lowering the value of a `static`: uses of earlier statics are built in place, not read.
     pub in_static_init: bool,
+    /// The bodies of `wait until` being lowered under a hold: the compiled name of the shared
+    /// static held, and the local that holds its guard.
+    pub held: Vec<(String, String, usize)>,
 }
 
 impl<'a> SsaBuilder<'a> {
@@ -60,6 +63,7 @@ impl<'a> SsaBuilder<'a> {
             nested_functions: Vec::new(),
             env_cache: HashMap::new(),
             in_static_init: false,
+            held: Vec::new(),
         }
     }
 
@@ -484,6 +488,85 @@ impl<'a> SsaBuilder<'a> {
         self.emit_inst(SsaOp::Call { callee, args }, None, span)
     }
 
+    /// The `shared static`s a `wait until` condition reads, in the order they are locked (by
+    /// name, so two waiters never lock in opposite orders).
+    fn shared_in_cond(&self, cond: &Expr) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        crate::syntax::walk::expr(cond, false, &mut |e| {
+            if let Some(n) = self.shared_root(e) {
+                if !found.contains(&n) {
+                    found.push(n);
+                }
+            }
+        }, &mut |_| {});
+        found.sort();
+        found
+    }
+
+    fn nil_value(&mut self, span: Span) -> ValueId {
+        let v = self.current_func.new_value(None, span);
+        self.current_func.const_values.insert(v, LitVal::Nil);
+        v
+    }
+
+    fn int_value(&mut self, n: i64, span: Span) -> ValueId {
+        let v = self.current_func.new_value(None, span);
+        self.current_func.const_values.insert(v, LitVal::Int(n));
+        v
+    }
+
+    /// The guard of the `i`th held static, out of the array that `__wait_hold` made.
+    fn held_guard(&mut self, guards: ValueId, i: usize, span: Span) -> ValueId {
+        let index = self.int_value(i as i64, span);
+        self.emit_inst(SsaOp::Index { base: guards, index }, None, span)
+    }
+
+    /// `__wait_hold(cond)`, `__wait_drop(h, cond)`, `__wait_body(h, cond)`, `__wait_end(h, cond)`:
+    /// the hold that makes the check of a `wait until` and its block one step. `h` is an array of
+    /// the guards of every shared static the condition reads. They do nothing if it reads none.
+    fn lower_wait_marker(&mut self, marker: &str, args: &[Expr], span: Span) -> ValueId {
+        let cond = args.last().expect("a wait marker names its condition");
+        let names = self.shared_in_cond(cond);
+        if names.is_empty() {
+            return if marker == "__wait_hold" {
+                self.emit_inst(SsaOp::ArrayLit(Vec::new()), None, span)
+            } else {
+                self.nil_value(span)
+            };
+        }
+        match marker {
+            "__wait_hold" => {
+                let mut guards = Vec::new();
+                for name in &names {
+                    let key = self.str_const(name, span);
+                    let cell = self.call_builtin("shared_static", vec![key], span);
+                    guards.push(self.call_builtin("cell_lock", vec![cell], span));
+                }
+                self.emit_inst(SsaOp::ArrayLit(guards), None, span)
+            }
+            "__wait_body" => {
+                let Expr::Ident(var, _) = &args[0] else { unreachable!("the hold is a local") };
+                for (i, name) in names.into_iter().enumerate() {
+                    self.held.push((name, var.clone(), i));
+                }
+                self.nil_value(span)
+            }
+            _ => {
+                if marker == "__wait_end" {
+                    for _ in &names {
+                        self.held.pop();
+                    }
+                }
+                let guards = self.lower_expr(&args[0]);
+                for i in 0..names.len() {
+                    let guard = self.held_guard(guards, i, span);
+                    self.call_builtin("cell_release", vec![guard], span);
+                }
+                self.nil_value(span)
+            }
+        }
+    }
+
     /// The compiled name of the `shared static` that `expr` itself names (`X` or `m.X`).
     fn shared_root(&self, expr: &Expr) -> Option<String> {
         if !matches!(expr, Expr::Ident(..) | Expr::FieldAccess { .. }) {
@@ -584,6 +667,15 @@ impl<'a> SsaBuilder<'a> {
         let mut steps = Vec::new();
         let name = self.shared_path(target, &mut steps).expect("checked above");
         let key = self.str_const(&name, span);
+        // Inside the block of a `wait until` that holds this static: the hold is ours already.
+        if let Some((var, at)) = self.held.iter().rev().find(|(n, _, _)| *n == name).map(|(_, v, i)| (v.clone(), *i)) {
+            let guards = self.get_var(&var).expect("the hold of a wait until is a local");
+            let guard = self.held_guard(guards, at, span);
+            let snap = self.call_builtin("cell_read", vec![guard], span);
+            let new = self.apply_shared_edit(snap, &steps, op, rhs, span);
+            self.call_builtin("cell_store", vec![guard, new], span);
+            return true;
+        }
         if !optimistic {
             let cell = self.call_builtin("shared_static", vec![key], span);
             let guard = self.call_builtin("cell_lock", vec![cell], span);
@@ -963,6 +1055,11 @@ impl<'a> SsaBuilder<'a> {
                 self.emit_inst(SsaOp::Unary(*op, val), None, span)
             }
             Expr::Call { callee, args, .. } => {
+                if let Expr::Ident(marker, _) = callee.as_ref() {
+                    if marker.starts_with("__wait_") {
+                        return self.lower_wait_marker(marker, args, span);
+                    }
+                }
                 if let Expr::Atom(_, variant_span) | Expr::FieldAccess { span: variant_span, .. } =
                     callee.as_ref()
                 {

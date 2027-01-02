@@ -845,7 +845,7 @@ fn the_last_trigger_dropped_wakes_waiters_with_closed() {
 
 #[test]
 fn a_wait_until_on_a_closed_signal_with_a_false_condition_ends_the_process() {
-    let source = "shared static S = (n: 0)\nfn owner(me):\n    let (t, s) = signal()\n    send(me, s)\n    let stop = receive()\n    return 0\nfn main() -> Int:\n    let o = spawn owner(0)\n    let s = receive()\n    send(o, 1)\n    wait s until S.n > 0:\n        return 1\n    return 0\n";
+    let source = "shared static S = (n: 0)\nfn owner(me):\n    let (t, s) = signal()\n    send(me, s)\n    let stop = receive()\n    return 0\nfn main() -> Int:\n    let o = spawn owner(0)\n    let s = receive()\n    send(o, 1)\n    wait s until S.n > 0:\n        S.n += 1\n    return 0\n";
     let (interpreter, native) = run_both_errors_any(source);
     for error in [interpreter, native] {
         assert!(error.contains("closed"), "{error}");
@@ -880,4 +880,50 @@ fn the_signal_examples_run_on_both_engines() {
     assert_eq!(run_project(&[("main.mesh", gate)]), Value::Int(4));
     let dead = include_str!("../../examples/signals/database_is_dead.mesh");
     assert_eq!(run_project(&[("main.mesh", dead)]), Value::Int(3));
+    let semaphore = include_str!("../../examples/signals/semaphore.mesh");
+    let mutex = include_str!("../../examples/signals/mutex.mesh");
+    let pool = include_str!("../../examples/signals/pool.mesh");
+    // The check and the take are one step, so these hold on every run, not most of them.
+    for _ in 0..20 {
+        assert_eq!(run_project(&[("main.mesh", semaphore)]), Value::Int(1));
+        assert_eq!(run_project(&[("main.mesh", mutex)]), Value::Int(20));
+        assert_eq!(run_project(&[("main.mesh", pool)]), Value::Int(1));
+    }
+}
+
+#[test]
+fn a_wait_until_takes_its_share_in_one_step_so_two_users_never_get_the_last_permit() {
+    // One permit, eight users that each take it, hold it while they count and give it back. If the
+    // check and the take were two steps, two users could be inside at once.
+    let source = "shared static P = (free: 1, inside: 0, clash: 0)\nfn user(sig, t):\n    wait sig until P.free > 0:\n        P.free -= 1\n        P.inside += 1\n        if P.inside > 1:\n            P.clash += 1\n    let i = 0\n    while i < 200:\n        i = i + 1\n    P.inside -= 1\n    P.free += 1\n    signal_fire(t)\n    send(0, 1)\nfn main() -> Int:\n    let (t, sig) = signal()\n    let i = 0\n    while i < 8:\n        spawn user(sig, t)\n        i = i + 1\n    let done = 0\n    while done < 8:\n        receive()\n        done = done + 1\n    return P.clash * 10 + P.free\n";
+    for _ in 0..20 {
+        assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(1));
+    }
+}
+
+#[test]
+fn a_wait_until_holds_every_shared_static_its_condition_reads() {
+    // The condition reads two statics; the block changes both while both are held.
+    let source = "shared static A = (n: 1)\nshared static B = (n: 1)\nfn user(sig, t):\n    wait sig until A.n > 0 and B.n > 0:\n        A.n -= 1\n        B.n -= 1\n    let i = 0\n    while i < 100:\n        i = i + 1\n    A.n += 1\n    B.n += 1\n    signal_fire(t)\n    send(0, 1)\nfn main() -> Int:\n    let (t, sig) = signal()\n    let i = 0\n    while i < 6:\n        spawn user(sig, t)\n        i = i + 1\n    let done = 0\n    while done < 6:\n        receive()\n        done = done + 1\n    return A.n * 10 + B.n\n";
+    for _ in 0..10 {
+        assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(11));
+    }
+}
+
+#[test]
+fn the_block_of_a_wait_until_that_holds_a_static_may_not_wait_receive_spawn_leave_or_touch_another() {
+    let head = "shared static A = (n: 1)\nshared static B = (n: 1)\nfn w() -> Int:\n    return 0\nfn main() -> Int:\n    let (t, sig) = signal()\n    wait sig until A.n > 0:\n";
+    for (body, what) in [
+        ("        let m = receive()\n", "receive"),
+        ("        spawn w()\n", "spawn"),
+        ("        B.n += 1\n", "another shared static"),
+        ("        return 1\n", "return"),
+    ] {
+        let source = format!("{head}{body}    return 0\n");
+        let error = compile_error(&[("main.mesh", &source)]);
+        assert!(error.contains("wait until") && error.contains("held"), "{what}: {error}");
+    }
+    // Without a shared static in the condition there is no hold, and no rule.
+    let free = "fn main() -> Int:\n    let (t, sig) = signal()\n    signal_fire(t)\n    let n = 1\n    wait sig until n > 0:\n        let m = 2\n    return 0\n";
+    assert_eq!(run_project(&[("main.mesh", free)]), Value::Int(0));
 }
