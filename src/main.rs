@@ -4,10 +4,10 @@ use lang::{
 };
 use std::env;
 use std::fs;
-use std::io::{self, BufWriter, Read};
+use std::io::{self, BufReader, BufWriter, Read};
 use std::process;
 use vmm::bytecode::disasm::print_disassembly_with_options;
-use vmm::bytecode::serde::write_bytecode;
+use vmm::bytecode::serde::{read_bytecode, write_bytecode};
 use vmm::vm::IonVM;
 
 fn print_usage() {
@@ -115,6 +115,66 @@ fn main() -> anyhow::Result<()> {
         show_all = true;
     }
 
+    // Support executing/disassembling precompiled IonVM bytecode (.bin) directly
+    if let Some(ref path) = file_path
+        && path.ends_with(".bin")
+        && (run_vm || show_bytecode)
+        && output_path.is_none()
+        && !show_ast
+        && !show_sema
+        && !show_mir
+        && !show_types
+        && !show_closures
+    {
+        let file = fs::File::open(path)
+            .with_context(|| format!("Failed to open bytecode file '{}'", path))?;
+        let mut reader = BufReader::new(file);
+        let bytecode = read_bytecode(&mut reader)
+            .map_err(|e| anyhow::anyhow!("Failed to deserialize bytecode '{}': {}", path, e))?;
+
+        if show_bytecode {
+            let stdout = io::stdout();
+            let mut handle = stdout.lock();
+            let _ = print_disassembly_with_options(&mut handle, &bytecode, true);
+            println!();
+        }
+
+        if run_vm {
+            if !quiet {
+                println!("=== [Execution: IonVM] ===");
+            }
+            lang::syntax::service::ensure_syntax_library_registered();
+            let vm = if native {
+                IonVM::new_native(bytecode)
+            } else {
+                IonVM::new(bytecode)
+            };
+            match vm {
+                Ok(mut vm) => match vm.run() {
+                    Ok(()) if quiet => {}
+                    Ok(()) => {
+                        if let Some(ret) = vm.entrypoint_return() {
+                            println!("Return value: {:?}", ret);
+                        } else {
+                            println!("Program finished successfully (no return value).");
+                        }
+                    }
+                    Err(e) => {
+                        let err = CompileError::VmRuntime(e.to_string());
+                        eprintln!("{}", err);
+                        process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    let err = CompileError::VmInit(e.to_string());
+                    eprintln!("{}", err);
+                    process::exit(1);
+                }
+            }
+        }
+        return Ok(());
+    }
+
     // Read source code from file or stdin
     let source_code = match file_path {
         Some(ref path) if path != "-" => fs::read_to_string(path)
@@ -135,7 +195,7 @@ fn main() -> anyhow::Result<()> {
     let file_label = file_path.as_deref().unwrap_or("<stdin>");
 
     // ── Pass 1: Lex + Parse ──────────────────────────────────────────────────
-    let module = match parse_with_path(&source_code, std::path::PathBuf::from(file_label)) {
+    let mut module = match parse_with_path(&source_code, std::path::PathBuf::from(file_label)) {
         Ok(m) => m,
         Err(e) => {
             let err = CompileError::from(e);
@@ -143,6 +203,19 @@ fn main() -> anyhow::Result<()> {
             process::exit(1);
         }
     };
+
+    // ── Pass 1.5: Macro Expansion ────────────────────────────────────────────
+    let macro_diags = lang::syntax::macros::expand_module(&mut module, file_label);
+    for d in &macro_diags {
+        if d.severity == 2 {
+            eprintln!("warning [{}:{}:{}]: {}", file_label, d.span.line, d.span.col, d.message);
+        }
+    }
+    if let Some(err) = lang::syntax::macros::first_error(&macro_diags) {
+        let err = CompileError::from(err);
+        eprintln!("{}", err.format_with_source(&source_code, Some(file_label)));
+        process::exit(1);
+    }
 
     if show_ast || show_all {
         println!("=== [Pass 1: Parsed CST / AST] ===");

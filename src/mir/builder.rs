@@ -1439,6 +1439,11 @@ impl<'a> SsaBuilder<'a> {
                 )
             }
             Expr::Receive(_) => self.emit_inst(SsaOp::Receive, None, span),
+            Expr::MacroCall { span, .. } => {
+                let val = self.current_func.new_value(None, *span);
+                self.current_func.const_values.insert(val, LitVal::Unit);
+                val
+            }
             Expr::Lambda {
                 params,
                 ret_type,
@@ -1457,6 +1462,8 @@ impl<'a> SsaBuilder<'a> {
                     .map(|function| function.compiled_name.clone())
                     .unwrap_or(expected_name);
                 let lambda_fn_def = FnDef {
+                    attrs: vec![],
+                    is_macro: false,
                     name: lambda_name.clone(),
                     type_params: vec![],
                     params: params.clone(),
@@ -1619,6 +1626,11 @@ impl<'a> SsaBuilder<'a> {
     fn collect_assigned_vars_in_expr(&self, expr: &Expr, set: &mut BTreeSet<VarId>) {
         match expr {
             Expr::Literal(..) | Expr::Ident(..) | Expr::Atom(..) | Expr::Receive(_) => {}
+            Expr::MacroCall { args, .. } => {
+                for a in args {
+                    self.collect_assigned_vars_in_expr(a, set);
+                }
+            }
             // A lambda body runs later and assigns through its own environment
             Expr::Lambda { .. } => {}
             Expr::InterpolatedString(parts, _) => {
@@ -1782,6 +1794,8 @@ pub fn build_ssa_program(resolved: &ResolvedProgram, module: &Module) -> SsaProg
     if !has_main && !top_level_stmts.is_empty() {
         let span = top_level_stmts[0].span();
         let main_fn_def = FnDef {
+            attrs: vec![],
+            is_macro: false,
             name: "main".to_string(),
             type_params: vec![],
             params: vec![],

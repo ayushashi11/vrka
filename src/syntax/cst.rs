@@ -44,6 +44,7 @@ pub struct Param {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldDef {
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub type_ann: TypeAnn,
     pub span: Span,
@@ -51,6 +52,7 @@ pub struct FieldDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariantDef {
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub payload: Vec<TypeAnn>,
     pub span: Span,
@@ -270,6 +272,11 @@ pub enum Expr {
         span: Span,
     },
     Receive(Span),
+    MacroCall {
+        name: String,
+        args: Vec<Expr>,
+        span: Span,
+    },
     Lambda {
         params: Vec<Param>,
         ret_type: Option<TypeAnn>,
@@ -299,6 +306,7 @@ impl Expr {
             Expr::Spawn { span, .. } => *span,
             Expr::Send { span, .. } => *span,
             Expr::Receive(s) => *s,
+            Expr::MacroCall { span, .. } => *span,
             Expr::Lambda { span, .. } => *span,
         }
     }
@@ -307,12 +315,14 @@ impl Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Let {
+        attrs: Vec<Attr>,
         name: String,
         type_ann: Option<TypeAnn>,
         init: Expr,
         span: Span,
     },
     Const {
+        attrs: Vec<Attr>,
         name: String,
         type_ann: Option<TypeAnn>,
         init: Expr,
@@ -420,7 +430,24 @@ pub enum Decl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum AttrArg {
+    String(String),
+    Int(i64),
+    Bool(bool),
+    Ident(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attr {
+    pub name: String,
+    pub args: Vec<AttrArg>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
+    pub attrs: Vec<Attr>,
+    pub is_macro: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub params: Vec<Param>,
@@ -431,6 +458,7 @@ pub struct FnDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDef {
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub type_params: Vec<String>,
     pub fields: Vec<FieldDef>,
@@ -439,6 +467,7 @@ pub struct StructDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDef {
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub type_params: Vec<String>,
     pub variants: Vec<VariantDef>,
@@ -447,6 +476,7 @@ pub struct EnumDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProtocolDef {
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub type_params: Vec<String>,
     pub properties: Vec<FieldDef>,
@@ -456,6 +486,7 @@ pub struct ProtocolDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDef {
+    pub attrs: Vec<Attr>,
     pub target_type: TypeAnn,
     pub for_protocol: Option<TypeAnn>,
     pub methods: Vec<FnDef>,

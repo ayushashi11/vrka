@@ -123,6 +123,8 @@ pub enum TokenKind {
     RBrace,    // }
     Comma,     // ,
     Semicolon, // ;
+    At,        // @
+    Bang,      // !
     Colon,     // :
 
     // Layout / Trivia
@@ -210,6 +212,8 @@ impl fmt::Display for TokenKind {
             TokenKind::RBrace => write!(f, "}}"),
             TokenKind::Comma => write!(f, ","),
             TokenKind::Semicolon => write!(f, ";"),
+            TokenKind::At => write!(f, "@"),
+            TokenKind::Bang => write!(f, "!"),
             TokenKind::Colon => write!(f, ":"),
             TokenKind::Newline => write!(f, "\\n"),
             TokenKind::Indent => write!(f, "<indent>"),

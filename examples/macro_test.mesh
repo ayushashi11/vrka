@@ -1,0 +1,53 @@
+# Showcase for Mesh directives (@attr), built-in macros, and user-defined IonVM macros.
+# Try running:  ./target/release/lang --run --quiet examples/macro_test.mesh
+# In VS Code:   hover over Point, x, y, legacy_double, doc, double, or check_zero!
+
+@doc("A 2D coordinate with documented fields.")
+struct Point: {
+    @doc("Horizontal position")
+    x: Int,
+    @doc("Vertical position")
+    y: Int,
+}
+
+@doc("Doubles any expression at compile time inside IonVM.")
+macro fn double(expr):
+    return "(${expr}) + (${expr})"
+
+@doc("Emits a compile-time warning if given 0.")
+macro fn check_zero(expr):
+    if expr == "0":
+        return "@warn:check_zero! saw 0 — is that intentional?"
+    return expr
+
+@doc("Builds a greeting expression at compile time.")
+macro fn greet(name):
+    return "\"Hello, \" + (${name}) + \"!\""
+
+@doc("Legacy helper kept for testing @deprecated diagnostics.")
+@deprecated("use double!() instead")
+@custom_meta("demo", 42, true)
+fn legacy_double(n: Int) -> Int:
+    return n * 2
+
+fn main():
+    @doc("Active label updated through ident!(doc) as an lvalue.")
+    let doc: String = "initial"
+    ident!(doc) = "updated via macro lvalue"
+    println(doc)
+
+    # User-defined IonVM macros
+    let doubled = double!(21)
+    let greeting = greet!("Mesh")
+    let checked = check_zero!(0)
+    println(greeting, " doubled = ", doubled, " checked = ", checked)
+
+    # Built-in freestanding macros
+    warn!("demo compile-time warning from warn!()")
+    println(file!(), ":", line!(), ":", col!(), " -> ", stringify!(1 + 2 * 3))
+
+    # Deprecated function call (triggers warning in VS Code LSP)
+    println("legacy_double(5) = ", legacy_double(5))
+
+    let p = Point(3, 4)
+    println("Point(", p.x, ", ", p.y, ")")

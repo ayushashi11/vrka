@@ -117,28 +117,193 @@ syntax_ffi_function!(
 
 // ── 3. mesh_check(source: String) / mesh_check_at(source, path) ──────────────
 
-fn diagnostic(message: String, line: usize, col: usize) -> FfiValue {
+fn diagnostic_with_severity(message: String, line: usize, col: usize, severity: i64) -> FfiValue {
     let mut map = HashMap::new();
     map.insert("message".to_string(), FfiValue::String(message));
     map.insert("line".to_string(), FfiValue::Integer(line as i64));
     map.insert("col".to_string(), FfiValue::Integer(col as i64));
-    map.insert("severity".to_string(), FfiValue::Integer(1)); // Error
+    map.insert("severity".to_string(), FfiValue::Integer(severity));
     FfiValue::Object(map)
 }
 
+fn diagnostic(message: String, line: usize, col: usize) -> FfiValue {
+    diagnostic_with_severity(message, line, col, 1) // Error
+}
+
+fn warning(message: String, line: usize, col: usize) -> FfiValue {
+    diagnostic_with_severity(message, line, col, 2) // Warning
+}
+
+fn deprecated_reason(attrs: &[crate::syntax::cst::Attr]) -> Option<String> {
+    let attr = attrs.iter().find(|a| a.name == "deprecated")?;
+    let reason = attr.args.iter().find_map(|a| match a {
+        crate::syntax::cst::AttrArg::String(s) => Some(s.clone()),
+        _ => None,
+    });
+    Some(reason.unwrap_or_default())
+}
+
+fn deprecated_warnings(module: &crate::syntax::cst::Module) -> Vec<FfiValue> {
+    use crate::syntax::cst::{Decl, Expr, Item, Stmt};
+    let mut deprecated: HashMap<String, String> = HashMap::new();
+    let mut deprecated_fields: HashMap<String, String> = HashMap::new();
+    for item in &module.items {
+        match item {
+            Item::Decl(Decl::Fn(f)) => {
+                if let Some(reason) = deprecated_reason(&f.attrs) {
+                    deprecated.insert(f.name.clone(), reason);
+                }
+            }
+            Item::Decl(Decl::Struct(s)) => {
+                if let Some(reason) = deprecated_reason(&s.attrs) {
+                    deprecated.insert(s.name.clone(), reason);
+                }
+                for f in &s.fields {
+                    if let Some(reason) = deprecated_reason(&f.attrs) {
+                        deprecated_fields.insert(f.name.clone(), reason);
+                    }
+                }
+            }
+            Item::Decl(Decl::Enum(e)) => {
+                if let Some(reason) = deprecated_reason(&e.attrs) {
+                    deprecated.insert(e.name.clone(), reason);
+                }
+                for v in &e.variants {
+                    if let Some(reason) = deprecated_reason(&v.attrs) {
+                        deprecated.insert(v.name.clone(), reason);
+                    }
+                }
+            }
+            Item::Decl(Decl::Protocol(p)) => {
+                if let Some(reason) = deprecated_reason(&p.attrs) {
+                    deprecated.insert(p.name.clone(), reason);
+                }
+                for prop in &p.properties {
+                    if let Some(reason) = deprecated_reason(&prop.attrs) {
+                        deprecated_fields.insert(prop.name.clone(), reason);
+                    }
+                }
+            }
+            Item::Decl(Decl::Impl(i)) => {
+                for m in &i.methods {
+                    if let Some(reason) = deprecated_reason(&m.attrs) {
+                        deprecated.insert(m.name.clone(), reason);
+                    }
+                }
+            }
+            Item::Decl(Decl::Import(_)) | Item::Stmt(_) => {}
+        }
+    }
+    let mut record_stmt = |s: &Stmt| match s {
+        Stmt::Let { attrs, name, .. } | Stmt::Const { attrs, name, .. } => {
+            if let Some(reason) = deprecated_reason(attrs) {
+                deprecated.insert(name.clone(), reason);
+            }
+        }
+        _ => {}
+    };
+    let mut noop_expr = |_e: &Expr| {};
+    for item in &module.items {
+        match item {
+            Item::Stmt(s) => {
+                record_stmt(s);
+                let b = crate::syntax::cst::Block {
+                    stmts: vec![s.clone()],
+                    tail_expr: None,
+                    span: s.span(),
+                };
+                crate::syntax::walk::block(&b, true, &mut noop_expr, &mut record_stmt);
+            }
+            Item::Decl(Decl::Fn(f)) => {
+                crate::syntax::walk::block(&f.body, true, &mut noop_expr, &mut record_stmt);
+            }
+            Item::Decl(Decl::Impl(i)) => {
+                for m in &i.methods {
+                    crate::syntax::walk::block(&m.body, true, &mut noop_expr, &mut record_stmt);
+                }
+            }
+            Item::Decl(_) => {}
+        }
+    }
+    if deprecated.is_empty() && deprecated_fields.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut check_expr = |e: &Expr| match e {
+        Expr::Ident(name, span) => {
+            if let Some(reason) = deprecated.get(name) {
+                let msg = if reason.is_empty() {
+                    format!("'{}' is deprecated", name)
+                } else {
+                    format!("'{}' is deprecated: {}", name, reason)
+                };
+                out.push(warning(msg, span.line, span.col));
+            }
+        }
+        Expr::FieldAccess { field, span, .. } => {
+            if let Some(reason) = deprecated_fields.get(field) {
+                let msg = if reason.is_empty() {
+                    format!("field '{}' is deprecated", field)
+                } else {
+                    format!("field '{}' is deprecated: {}", field, reason)
+                };
+                out.push(warning(msg, span.line, span.col));
+            }
+        }
+        _ => {}
+    };
+    let mut noop_stmt = |_s: &crate::syntax::cst::Stmt| {};
+    for item in &module.items {
+        match item {
+            Item::Decl(Decl::Fn(f)) => {
+                crate::syntax::walk::block(&f.body, true, &mut check_expr, &mut noop_stmt);
+            }
+            Item::Decl(Decl::Impl(i)) => {
+                for m in &i.methods {
+                    crate::syntax::walk::block(&m.body, true, &mut check_expr, &mut noop_stmt);
+                }
+            }
+            Item::Stmt(s) => {
+                let b = crate::syntax::cst::Block {
+                    stmts: vec![s.clone()],
+                    tail_expr: None,
+                    span: s.span(),
+                };
+                crate::syntax::walk::block(&b, true, &mut check_expr, &mut noop_stmt);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Runs the same front end as `compile_with_path` (parse, prelude, imports,
-/// name resolution, type inference) and returns the first error found.
+/// name resolution, type inference) and returns the first error found, or any
+/// `@deprecated` warnings when checking succeeds.
 /// Lines and columns are 1-based positions in `src`. A type error is placed at
 /// the instruction whose constraint failed (1:1 if none was recorded).
 pub fn check_source(src: &str, path: Option<&str>) -> Vec<FfiValue> {
     let file = path.map(std::path::PathBuf::from);
-    let module = match crate::syntax::parse_with_path(
+    let file_label = file
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .unwrap_or("<memory>");
+    let mut module = match crate::syntax::parse_with_path(
         src,
         file.clone().unwrap_or_else(|| std::path::PathBuf::from("<memory>")),
     ) {
         Ok(m) => m,
         Err(e) => return vec![diagnostic(e.message, e.span.line, e.span.col)],
     };
+    let macro_diags = crate::syntax::macros::expand_module(&mut module, file_label);
+    let mut out_diags: Vec<FfiValue> = macro_diags
+        .iter()
+        .map(|d| diagnostic_with_severity(d.message.clone(), d.span.line, d.span.col, d.severity))
+        .collect();
+    if macro_diags.iter().any(|d| d.severity == 1) {
+        return out_diags;
+    }
     let loader = crate::ModuleLoader::new(
         file.as_deref().and_then(|p| p.parent().map(|d| d.to_path_buf())),
     );
@@ -147,18 +312,23 @@ pub fn check_source(src: &str, path: Option<&str>) -> Vec<FfiValue> {
         Err(e) => {
             let err = crate::CompileError::from(e);
             let (line, col) = err.location().unwrap_or((1, 1));
-            return vec![diagnostic(err.to_string(), line, col)];
+            out_diags.push(diagnostic(err.to_string(), line, col));
+            return out_diags;
         }
     };
     let ssa = build_ssa_program(&resolved, &resolved.module);
     let mut inferrer = TypeInferrer::new();
     inferrer.register_program_declarations(&resolved, &resolved.module);
     match inferrer.infer_program(&ssa) {
-        Ok(_) => Vec::new(),
+        Ok(_) => {
+            out_diags.extend(deprecated_warnings(&module));
+            out_diags
+        }
         Err(e) => {
             let err = crate::CompileError::from_type_error(e, inferrer.error_span);
             let (line, col) = err.location().unwrap_or((1, 1));
-            vec![diagnostic(err.to_string(), line, col)]
+            out_diags.push(diagnostic(err.to_string(), line, col));
+            out_diags
         }
     }
 }

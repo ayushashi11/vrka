@@ -1087,6 +1087,12 @@ impl Resolver {
                 self.resolve_expr(message)
             }
             Expr::Receive(_) => Ok(()),
+            Expr::MacroCall { args, .. } => {
+                for a in args {
+                    self.resolve_expr(a)?;
+                }
+                Ok(())
+            }
             Expr::Lambda {
                 params, body, span, ..
             } => {

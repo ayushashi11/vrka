@@ -802,6 +802,11 @@ impl Renamer<'_> {
     fn expr(&mut self, expr: &mut Expr) {
         match expr {
             Expr::Literal(..) | Expr::Ident(..) | Expr::Atom(..) | Expr::Receive(_) => {}
+            Expr::MacroCall { args, .. } => {
+                for a in args {
+                    self.expr(a);
+                }
+            }
             Expr::InterpolatedString(parts, _) => {
                 for part in parts {
                     if let StringPart::Expr(e) = part {

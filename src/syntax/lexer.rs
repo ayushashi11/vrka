@@ -229,6 +229,8 @@ impl<'a> Lexer<'a> {
             '}' => Some(TokenKind::RBrace),
             ',' => Some(TokenKind::Comma),
             ';' => Some(TokenKind::Semicolon),
+            '@' => Some(TokenKind::At),
+            '!' => Some(TokenKind::Bang),
             ':' => {
                 // If followed by an ident char, it's an atom :tag!
                 if rem.len() > 1

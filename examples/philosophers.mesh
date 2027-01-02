@@ -1,0 +1,90 @@
+// Dining philosophers in Mesh.
+//
+// Every fork is a process. A philosopher asks for a fork with
+// (op: "take", from: me), waits for (op: "granted"), and gives it back with
+// (op: "put", from: me). A fork that is in use only listens for "put", so any
+// other "take" simply waits in its mailbox until the fork is free again.
+//
+// No deadlock: each philosopher picks up the lower-numbered of its two forks
+// first, so the philosophers can never all wait in a circle.
+
+@doc("burn cycles")
+fn busy(n: Int) -> Int:
+    let i = 0
+    let s = 0
+    while i < n:
+        s = (s * 31 + i) % 1000003
+        i = i + 1
+    return s
+
+fn fork(id: Int):
+    let served = 0
+    loop:
+        let who = receive:
+            (op: "take", from: p) => p
+            (op: "stop") => -1
+        if who == -1:
+            break
+        served = served + 1
+        send(who, (op: "granted", fork: id))
+        receive:
+            (op: "put") => 0
+    println("fork ${id} was picked up ${served} times")
+
+fn take(f: Int, me: Int):
+    send(f, (op: "take", from: me))
+    receive:
+        (op: "granted") => 0
+
+fn philosopher(i: Int, meals: Int):
+    // main sends our own pid and our two forks, lower-numbered first
+    let me = 0
+    let first = 0
+    let second = 0
+    receive:
+        (op: "setup", me: m, first: a, second: b) =>
+            me = m
+            first = a
+            second = b
+    let eaten = 0
+    while eaten < meals:
+        busy(20000 + i * 7000)              // think
+        take(first, me)
+        take(second, me)
+        eaten = eaten + 1
+        println("philosopher ${i} eats (meal ${eaten})")
+        busy(10000)                          // eat
+        send(second, (op: "put", from: me))
+        send(first, (op: "put", from: me))
+    send(0, (op: "done", who: i))
+
+fn main():
+    let n = 5
+    let meals = 3
+    let forks = []
+    let i = 0
+    while i < n:
+        forks.push(spawn fork(i))
+        i = i + 1
+    i = 0
+    while i < n:
+        let left = i
+        let right = (i + 1) % n
+        let lo = left
+        let hi = right
+        if right < left:
+            lo = right
+            hi = left
+        let p = spawn philosopher(i, meals)
+        send(p, (op: "setup", me: p, first: forks[lo], second: forks[hi]))
+        i = i + 1
+    let done = 0
+    while done < n:
+        receive:
+            (op: "done") => 0
+        done = done + 1
+    println("all ${n} philosophers ate ${meals} meals each")
+    i = 0
+    while i < n:
+        send(forks[i], (op: "stop", from: 0))
+        i = i + 1

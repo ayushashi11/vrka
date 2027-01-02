@@ -1,5 +1,7 @@
 struct Point: {
+    @doc("The x value of the point")
     x: Int,
+    @doc("The y value of the point")
     y: Int,
 }
 

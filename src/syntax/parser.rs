@@ -138,35 +138,138 @@ impl<'a> Parser<'a> {
         })
     }
 
+    pub fn parse_attrs(&mut self) -> Result<Vec<Attr>, ParseError> {
+        let mut attrs = Vec::new();
+        while self.check(&TokenKind::At) {
+            let at = self.advance();
+            let name = self.parse_ident_name()?;
+            let mut end_span = self.current.span;
+            let mut args = Vec::new();
+            if self.match_token(&TokenKind::LParen) {
+                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                    let arg = match self.current.kind.clone() {
+                        TokenKind::String(s) => {
+                            self.advance();
+                            AttrArg::String(s)
+                        }
+                        TokenKind::Int(n) => {
+                            self.advance();
+                            AttrArg::Int(n)
+                        }
+                        TokenKind::Minus => {
+                            self.advance();
+                            match self.current.kind.clone() {
+                                TokenKind::Int(n) => {
+                                    self.advance();
+                                    AttrArg::Int(-n)
+                                }
+                                _ => {
+                                    return Err(ParseError {
+                                        message: "Expected integer literal after '-' in directive argument".to_string(),
+                                        span: self.current.span,
+                                    });
+                                }
+                            }
+                        }
+                        TokenKind::True => {
+                            self.advance();
+                            AttrArg::Bool(true)
+                        }
+                        TokenKind::False => {
+                            self.advance();
+                            AttrArg::Bool(false)
+                        }
+                        TokenKind::Ident(id) => {
+                            self.advance();
+                            AttrArg::Ident(id)
+                        }
+                        _ => {
+                            return Err(ParseError {
+                                message: format!("Unexpected token '{}' in directive arguments", self.current.kind),
+                                span: self.current.span,
+                            });
+                        }
+                    };
+                    args.push(arg);
+                    if !self.match_token(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let rparen = self.expect(&TokenKind::RParen)?;
+                end_span = rparen.span;
+            }
+            attrs.push(Attr {
+                name,
+                args,
+                span: at.span.merge(end_span),
+            });
+            self.skip_terminators();
+        }
+        Ok(attrs)
+    }
+
     pub fn parse_item(&mut self) -> Result<Item, ParseError> {
         if let Some(stmt) = self.pending.pop_front() {
             return Ok(Item::Stmt(stmt));
         }
+        let attrs = self.parse_attrs()?;
+        if self.check_contextual("macro") && self.peek_check(&TokenKind::Fn) {
+            let macro_kw = self.advance();
+            let mut decl = self.parse_fn_def()?;
+            decl.attrs = attrs;
+            decl.is_macro = true;
+            decl.span = macro_kw.span.merge(decl.span);
+            return Ok(Item::Decl(Decl::Fn(decl)));
+        }
+        if !attrs.is_empty() && self.check_contextual("shared") && self.peek_check(&TokenKind::Static) {
+            let mut stmt = self.parse_stmt()?;
+            if let Stmt::Const { attrs: a, .. } = &mut stmt {
+                *a = attrs;
+            }
+            return Ok(Item::Stmt(stmt));
+        }
         match &self.current.kind {
             TokenKind::Fn => {
-                let decl = self.parse_fn_def()?;
+                let mut decl = self.parse_fn_def()?;
+                decl.attrs = attrs;
                 Ok(Item::Decl(Decl::Fn(decl)))
             }
             TokenKind::Struct => {
-                let decl = self.parse_struct_def()?;
+                let mut decl = self.parse_struct_def()?;
+                decl.attrs = attrs;
                 Ok(Item::Decl(Decl::Struct(decl)))
             }
             TokenKind::Enum => {
-                let decl = self.parse_enum_def()?;
+                let mut decl = self.parse_enum_def()?;
+                decl.attrs = attrs;
                 Ok(Item::Decl(Decl::Enum(decl)))
             }
             TokenKind::Protocol => {
-                let decl = self.parse_protocol_def()?;
+                let mut decl = self.parse_protocol_def()?;
+                decl.attrs = attrs;
                 Ok(Item::Decl(Decl::Protocol(decl)))
             }
             TokenKind::Impl => {
-                let decl = self.parse_impl_def()?;
+                let mut decl = self.parse_impl_def()?;
+                decl.attrs = attrs;
                 Ok(Item::Decl(Decl::Impl(decl)))
             }
-            TokenKind::Import => {
+            TokenKind::Import if attrs.is_empty() => {
                 let decl = self.parse_import_decl()?;
                 Ok(Item::Decl(Decl::Import(decl)))
             }
+            TokenKind::Let | TokenKind::Const | TokenKind::Static => {
+                let mut stmt = self.parse_stmt()?;
+                match &mut stmt {
+                    Stmt::Let { attrs: a, .. } | Stmt::Const { attrs: a, .. } => *a = attrs,
+                    _ => {}
+                }
+                Ok(Item::Stmt(stmt))
+            }
+            _ if !attrs.is_empty() => Err(ParseError {
+                message: format!("Expected declaration or binding after '@{}' directive", attrs[0].name),
+                span: self.current.span,
+            }),
             _ => {
                 let stmt = self.parse_stmt()?;
                 Ok(Item::Stmt(stmt))
@@ -205,6 +308,8 @@ impl<'a> Parser<'a> {
         let span = fn_tok.span.merge(body.span);
 
         Ok(FnDef {
+            attrs: vec![],
+            is_macro: false,
             name,
             type_params,
             params,
@@ -232,6 +337,7 @@ impl<'a> Parser<'a> {
             if self.check(&TokenKind::RBrace) {
                 break;
             }
+            let field_attrs = self.parse_attrs()?;
             let field_name = self.parse_ident_name()?;
             if self.check(&TokenKind::Colon) {
                 self.advance();
@@ -239,6 +345,7 @@ impl<'a> Parser<'a> {
             let type_ann = self.parse_type_ann()?;
             let span = type_ann.span();
             fields.push(FieldDef {
+                attrs: field_attrs,
                 name: field_name,
                 type_ann,
                 span,
@@ -252,6 +359,7 @@ impl<'a> Parser<'a> {
         self.lexer.pop_mode();
 
         Ok(StructDef {
+            attrs: vec![],
             name,
             type_params,
             fields,
@@ -277,6 +385,7 @@ impl<'a> Parser<'a> {
             if self.check(&TokenKind::RBrace) {
                 break;
             }
+            let v_attrs = self.parse_attrs()?;
             let v_name = self.parse_ident_name()?;
             let mut payload = Vec::new();
             if self.match_token(&TokenKind::LParen) {
@@ -289,6 +398,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RParen)?;
             }
             variants.push(VariantDef {
+                attrs: v_attrs,
                 name: v_name,
                 payload,
                 span: lbrace.span,
@@ -302,6 +412,7 @@ impl<'a> Parser<'a> {
         self.lexer.pop_mode();
 
         Ok(EnumDef {
+            attrs: vec![],
             name,
             type_params,
             variants,
@@ -348,6 +459,7 @@ impl<'a> Parser<'a> {
                     span: fn_tok.span,
                 });
             } else {
+                let prop_attrs = self.parse_attrs()?;
                 let prop_name = self.parse_ident_name()?;
                 if self.check(&TokenKind::Colon) {
                     self.advance();
@@ -355,6 +467,7 @@ impl<'a> Parser<'a> {
                 let type_ann = self.parse_type_ann()?;
                 let span = type_ann.span();
                 properties.push(FieldDef {
+                    attrs: prop_attrs,
                     name: prop_name,
                     type_ann,
                     span,
@@ -369,6 +482,7 @@ impl<'a> Parser<'a> {
         self.lexer.pop_mode();
 
         Ok(ProtocolDef {
+            attrs: vec![],
             name,
             type_params,
             properties,
@@ -399,15 +513,19 @@ impl<'a> Parser<'a> {
             if self.check(&TokenKind::RBrace) {
                 break;
             }
+            let method_attrs = self.parse_attrs()?;
             self.in_impl = true;
             let method = self.parse_fn_def();
             self.in_impl = false;
-            methods.push(method?);
+            let mut method = method?;
+            method.attrs = method_attrs;
+            methods.push(method);
             self.skip_terminators();
         }
         let rbrace = self.expect(&TokenKind::RBrace)?;
 
         Ok(ImplDef {
+            attrs: vec![],
             target_type,
             for_protocol,
             methods,
@@ -628,15 +746,19 @@ impl<'a> Parser<'a> {
     // ── Statements ──────────────────────────────────────────────────────────
 
     pub fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let attrs = self.parse_attrs()?;
         // `shared static X = ...`: `shared` is a word of its own, not a keyword.
         if self.check_contextual("shared") && self.peek_check(&TokenKind::Static) {
             self.advance();
             let mut stmt = self.parse_stmt()?;
-            if let Stmt::Const { shared, frozen, span, .. } = &mut stmt {
+            if let Stmt::Const { shared, frozen, span, attrs: a, .. } = &mut stmt {
                 if *frozen {
                     return Err(ParseError::new("a `static const` is frozen; it can't also be `shared`", *span));
                 }
                 *shared = true;
+                if !attrs.is_empty() {
+                    *a = attrs;
+                }
             }
             return Ok(stmt);
         }
@@ -688,10 +810,10 @@ impl<'a> Parser<'a> {
                     let index_span = self.synth_span(span);
                     let index = Expr::Literal(LitVal::Int(at as i64), self.synth_span(span));
                     let item = Expr::Index { base: Box::new(base), index: Box::new(index), span: index_span };
-                    parts.push(Stmt::Let { name, type_ann: None, init: item, span: self.synth_span(span) });
+                    parts.push(Stmt::Let { attrs: vec![], name, type_ann: None, init: item, span: self.synth_span(span) });
                 }
                 self.pending.extend(parts);
-                Ok(Stmt::Let { name: whole, type_ann: None, init, span })
+                Ok(Stmt::Let { attrs: vec![], name: whole, type_ann: None, init, span })
             }
             TokenKind::Let => {
                 let kw = self.advance();
@@ -708,6 +830,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 Ok(Stmt::Let {
+                    attrs,
                     name,
                     type_ann,
                     init,
@@ -731,6 +854,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 Ok(Stmt::Const {
+                    attrs,
                     name,
                     type_ann,
                     init,
@@ -875,7 +999,7 @@ impl<'a> Parser<'a> {
         }
         for (at, (signal, name, body)) in waits.into_iter().enumerate() {
             let var = format!("__sg{id}_{at}");
-            stmts.push(Stmt::Let { name: var.clone(), type_ann: None, init: signal, span: self.synth_span(span) });
+            stmts.push(Stmt::Let { attrs: vec![], name: var.clone(), type_ann: None, init: signal, span: self.synth_span(span) });
             let sig = self.synth_ident(&var, span);
             let tag = Expr::Literal(LitVal::Int(at as i64), self.synth_span(span));
             stmts.push(self.call_stmt("receive_enlist", vec![sig, tag], span));
@@ -979,14 +1103,14 @@ impl<'a> Parser<'a> {
         let enlist = {
             let callee = self.synth_ident("signal_enlist", base);
             let arg = self.synth_ident(&sig, base);
-            Stmt::Let { name: ticket.clone(), type_ann: None, init: Expr::Call { callee: Box::new(callee), args: vec![arg], span: self.synth_span(base) }, span: self.synth_span(base) }
+            Stmt::Let { attrs: vec![], name: ticket.clone(), type_ann: None, init: Expr::Call { callee: Box::new(callee), args: vec![arg], span: self.synth_span(base) }, span: self.synth_span(base) }
         };
         let cancel = { let a = self.synth_ident(&ticket, base); self.call_stmt("ticket_cancel", vec![a], base) };
         let first_yes = vec![cancel, set_go(self)];
         let wait = {
             let callee = self.synth_ident("ticket_wait", base);
             let arg = self.synth_ident(&ticket, base);
-            Stmt::Let { name: claim.clone(), type_ann: None, init: Expr::Call { callee: Box::new(callee), args: vec![arg], span: self.synth_span(base) }, span: self.synth_span(base) }
+            Stmt::Let { attrs: vec![], name: claim.clone(), type_ann: None, init: Expr::Call { callee: Box::new(callee), args: vec![arg], span: self.synth_span(base) }, span: self.synth_span(base) }
         };
         let done = { let a = self.synth_ident(&claim, base); self.call_stmt("claim_done", vec![a], base) };
         let second_yes = vec![done, set_go(self)];
@@ -1023,9 +1147,9 @@ impl<'a> Parser<'a> {
         let body_begin = marker(self, "__wait_body");
         let body_end = marker(self, "__wait_end");
         let lets = vec![
-            Stmt::Let { name: sig, type_ann: None, init: signal, span: self.synth_span(base) },
-            Stmt::Let { name: go.clone(), type_ann: None, init: Expr::Literal(LitVal::Bool(false), self.synth_span(base)), span: self.synth_span(base) },
-            Stmt::Let { name: hold.clone(), type_ann: None, init: Expr::ArrayLit(Vec::new(), self.synth_span(base)), span: self.synth_span(base) },
+            Stmt::Let { attrs: vec![], name: sig, type_ann: None, init: signal, span: self.synth_span(base) },
+            Stmt::Let { attrs: vec![], name: go.clone(), type_ann: None, init: Expr::Literal(LitVal::Bool(false), self.synth_span(base)), span: self.synth_span(base) },
+            Stmt::Let { attrs: vec![], name: hold.clone(), type_ann: None, init: Expr::ArrayLit(Vec::new(), self.synth_span(base)), span: self.synth_span(base) },
             Stmt::While { cond: go_false, body: round, span: self.synth_span(base) },
             body_begin,
             Stmt::Expr(Expr::Block(body)),
@@ -1364,6 +1488,24 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) => {
                 let val = s.clone();
                 let tok = self.advance();
+                if self.match_token(&TokenKind::Bang) {
+                    self.expect(&TokenKind::LParen)?;
+                    self.lexer.push_mode(LexMode::ExprMl);
+                    let mut args = Vec::new();
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        args.push(self.parse_expr()?);
+                        if !self.match_token(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    let rparen = self.expect(&TokenKind::RParen)?;
+                    self.lexer.pop_mode();
+                    return Ok(Expr::MacroCall {
+                        name: val,
+                        args,
+                        span: tok.span.merge(rparen.span),
+                    });
+                }
                 Ok(Expr::Ident(val, tok.span))
             }
             TokenKind::LParen => {

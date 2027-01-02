@@ -54,6 +54,11 @@ pub fn expr(e: &Expr, into_lambdas: bool, fe: &mut dyn FnMut(&Expr), fs: &mut dy
                 expr(a, into_lambdas, fe, fs);
             }
         }
+        Expr::MacroCall { args, .. } => {
+            for a in args {
+                expr(a, into_lambdas, fe, fs);
+            }
+        }
         Expr::FieldAccess { base, .. } => expr(base, into_lambdas, fe, fs),
         Expr::Index { base, index, .. } => {
             expr(base, into_lambdas, fe, fs);

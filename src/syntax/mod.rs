@@ -3,6 +3,7 @@ pub mod format;
 pub mod hover;
 pub mod layout;
 pub mod lexer;
+pub mod macros;
 pub mod parser;
 pub mod service;
 pub mod token;

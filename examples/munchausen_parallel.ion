@@ -16,6 +16,11 @@ fn find_next(cur_start: Int, end_val: Int, powers: [Int]) -> Int:
         cur = cur + 1
     return -1
 
+@doc(
+    "Worker function that finds Munchausen numbers in a given range and sends a message to the parent process when done."
+)
+@deprecated("should move all logic to find_next")
+@custom_tag("fish", 42)
 fn worker(start_n: Int, end_n: Int, powers: [Int], parent_pid: Int):
     let cur = start_n
     while cur < end_n:
@@ -29,6 +34,7 @@ fn worker(start_n: Int, end_n: Int, powers: [Int], parent_pid: Int):
 
 fn main():
     let powers = [0, 1, 4, 27, 256, 3125, 46656, 823543, 16777216, 387420489]
+    @doc("10M")
     let n_limit = 10000000
     let num_workers = 16
     let chunk = n_limit / num_workers
