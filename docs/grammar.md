@@ -276,11 +276,35 @@ names a namespace of the compiler.
   * A `shared static` can't hold a function, a handle or a shared array or struct.
   * These work with `--native` too: native code asks the VM for each step, and a step that has to
     wait parks the process and runs again when it wakes.
-* Signals (built-ins): `let s = signal()`; `signal_fire(s)` or `signal_fire(s, v)` wakes the
-  oldest process waiting on `s` and nobody else, and gives whether anyone was waiting (a firing
-  with nobody waiting is lost). `let c = signal_wait(s)` waits to be woken and gives a claim;
-  `claim_value(c)` is `v` (frozen) and `claim_done(c)` says the firing is used up. A claim that
-  is dropped without `claim_done`, as when its process ends, passes the firing to the next waiter.
+* Signals (built-ins): `let (trigger, sig) = signal()` makes a signal with two handles. Whoever holds
+  the `trigger` owns publishing: `signal_fire(trigger)` or `signal_fire(trigger, v)` wakes the
+  oldest process waiting on `sig` and nobody else, and gives whether anyone was waiting (a firing
+  with nobody waiting is lost). Whoever holds `sig` can only wait: `let c = signal_wait(sig)` waits
+  to be woken and gives a claim; `claim_value(c)` is `v` (frozen) and `claim_done(c)` says the
+  firing is used up. A claim that is dropped without `claim_done`, as when its process ends, passes
+  the firing to the next waiter. Firing a `sig` or waiting on a `trigger` ends the process. Both
+  handles can be copied and sent in messages, spawn arguments and frozen values; hand out `sig` and
+  keep the `trigger` private. A global signal is a `static const` holding the `sig`, with the
+  `trigger` kept by whoever may fire it.
+  * `let (a, b) = expr` takes a tuple apart into two names (any number of names).
+  * **Closed.** When the last `trigger` is gone (its holders ended), the signal is closed: every
+    waiter wakes with the text `:Closed` as the claim's value (`claim_closed(c)` says so), and a
+    later `signal_wait` gets it at once.
+  * `wait sig until cond:` followed by a block waits until `cond` holds, then runs the block. It
+    puts the process on the waiters of `sig` before it looks at `cond`, so a firing in between is
+    not missed, and then parks until it is woken; a wake that finds `cond` false gives the firing to
+    the next waiter and starts again. It never spins. `cond` is evaluated twice per round, so it must
+    not have effects. The block is not atomic with the check: wait for a state with it, and do not
+    use it to take a share of a state that other waiters take too. On a closed signal whose
+    condition is false, the process ends with an error. The built-ins under it are
+    `signal_enlist(sig)` (gives a ticket), `ticket_wait(t)`, `ticket_cancel(t)`, `claim_release(c)`
+    and `claim_closed(c)`.
+  * `receive:` takes `wait sig as v => body` arms (`as v` is optional) next to the message arms and
+    `after`. A firing of `sig` arrives as a message to the process itself, which the arm takes like
+    any other, so a signal can end a `receive` without any message, like `after` does. Messages
+    that are already in the mailbox come first; among firings the arm order decides. When the
+    `receive` ends on another arm, a firing it had not taken goes to the next waiter. Timeouts
+    (`after`) work as before. See `examples/signals/`.
   * A plain `const` holding a record or array is an error when the module has `main`; use
     `static`. (In a module without `main` the top-level statements are `main`'s body, where
     any `const` is a local.)

@@ -1,0 +1,25 @@
+# A receive that a signal can end without any message, like `after`: the database library keeps
+# the trigger, clients hold only `dead`.
+fn database(dead_trigger, client):
+    send(client, (op: "rows", data: 3))
+    let stop = receive()
+    signal_fire(dead_trigger, :Dead)
+
+fn session(dead, me):
+    let total = 0
+    let alive = true
+    while alive:
+        receive:
+            (op: "rows", data: d) => total = total + d
+            wait dead as why =>
+                send(me, total)
+                alive = false
+
+fn main() -> Int:
+    let (dead_trigger, dead) = signal()
+    let s = spawn session(dead, 0)
+    let db = spawn database(dead_trigger, s)
+    let late = receive:
+        after 200 => 0
+    send(db, 1)
+    return receive()
