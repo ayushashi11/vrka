@@ -739,3 +739,48 @@ fn shared_statics_and_signals_survive_a_collection_at_every_allocation() {
     assert_eq!(vm.entrypoint_return().unwrap(), Value::Int(512));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── a deadlock is reported, not a hang ────────────────────────────────────────────────
+
+/// Run a one-file program on the interpreter and on native code, and give each one's error.
+fn run_both_errors(source: &str) -> (String, String) {
+    use vmm::vm::IonVM;
+    let (dir, result) = project(&[("main.mesh", source)]);
+    let bytecode = result.unwrap_or_else(|e| panic!("does not compile: {}", e));
+    let run = |engine: fn(vmm::bytecode::instruction::Bytecode) -> Result<IonVM, _>| {
+        let mut vm = match engine(bytecode.clone()) {
+            Ok(vm) => vm,
+            Err(_) => panic!("vm init"),
+        };
+        vm.run().expect_err("the program should report a deadlock")
+    };
+    let errors = (run(IonVM::new), run(IonVM::new_native));
+    let _ = std::fs::remove_dir_all(&dir);
+    errors
+}
+
+#[test]
+fn a_process_waiting_on_a_signal_nobody_fires_is_reported() {
+    let source = "fn main() -> Int:\n    let s = signal()\n    let claim = signal_wait(s)\n    return 1\n";
+    let (interpreter, native) = run_both_errors(source);
+    for error in [interpreter, native] {
+        assert!(error.contains("deadlock") && error.contains("process 0 waits for a firing of signal"), "{error}");
+    }
+}
+
+#[test]
+fn every_waiting_process_is_named_with_what_it_waits_for() {
+    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    send(0, 1)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    return receive()\n";
+    let (interpreter, native) = run_both_errors(source);
+    for error in [interpreter, native] {
+        assert!(error.contains("process 0 waits for a message"), "{error}");
+        assert!(error.contains("process 1 waits for a firing of signal"), "{error}");
+    }
+}
+
+#[test]
+fn a_program_that_is_not_stuck_is_not_reported() {
+    // The worker is woken by the firing in time; a message wait alone is never reported either.
+    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    claim_done(claim)\n    send(0, 7)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(s)\n    return receive()\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(7));
+}
