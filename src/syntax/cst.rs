@@ -328,15 +328,16 @@ pub enum Stmt {
     Assign {
         target: Expr,
         val: Expr,
-        /// `exclusive X.a = v`: change a shared static while holding it, not by compare-and-swap.
-        exclusive: bool,
+        /// `optimistic X.a = v`: change a shared static by compare-and-swap, without holding it. The
+        /// default is to hold it (`exclusive`, which may also be written out).
+        optimistic: bool,
         span: Span,
     },
     AugAssign {
         target: Expr,
         op: BinOp,
         val: Expr,
-        exclusive: bool,
+        optimistic: bool,
         span: Span,
     },
     While {
