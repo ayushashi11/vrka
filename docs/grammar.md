@@ -248,8 +248,12 @@ names a namespace of the compiler.
     module it imports. Calls, operators and anything else are errors.
   * Other modules read it as `geo.Origin.x`, or by name after `import (Origin:) from "geo"`.
   * It is immutable: `Origin.x = 1`, `Origin.x += 1`, `Pts[0] = 1` and `geo.Origin.x = 1` are
-    compile errors. Each use builds its own copy of the value, so `let p = Origin` gives a
-    record that can be changed without affecting `Origin`.
+    compile errors. It is a frozen value, built once when the program starts and shared by every
+    process: a use copies nothing, and sending it to another process copies nothing. `let p = Origin`
+    makes `p` the same frozen value, so changing `p` ends the process with "can't change a frozen
+    value". Use `thaw(Origin)` for a copy that can be changed, and `is_frozen(x)` to ask.
+  * On `--native` a static comes into native code as a copy that can change (nothing is shared
+    across the boundary), so the refusal above is the interpreter's.
   * A plain `const` holding a record or array is an error when the module has `main`; use
     `static`. (In a module without `main` the top-level statements are `main`'s body, where
     any `const` is a local.)

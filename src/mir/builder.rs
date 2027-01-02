@@ -25,6 +25,8 @@ pub struct SsaBuilder<'a> {
     pub loop_stack: Vec<LoopCtx>,
     pub nested_functions: Vec<SsaFunction>,
     pub env_cache: HashMap<Vec<ValueId>, ValueId>,
+    /// Lowering the value of a `static`: uses of earlier statics are built in place, not read.
+    pub in_static_init: bool,
 }
 
 impl<'a> SsaBuilder<'a> {
@@ -50,6 +52,7 @@ impl<'a> SsaBuilder<'a> {
             loop_stack: Vec::new(),
             nested_functions: Vec::new(),
             env_cache: HashMap::new(),
+            in_static_init: false,
         }
     }
 
@@ -90,6 +93,10 @@ impl<'a> SsaBuilder<'a> {
                 .params
                 .push((param.name.clone(), val, param.type_ann.clone()));
             builder.declare_var(&param.name, val);
+        }
+
+        if builder.compiled_name == "main" {
+            builder.emit_static_inits();
         }
 
         // Lower function body
@@ -430,10 +437,41 @@ impl<'a> SsaBuilder<'a> {
     }
 
     /// The value of the static that the name at `span` refers to.
-    fn static_init(&self, span: Span) -> Option<Expr> {
+    fn static_init(&self, span: Span) -> Option<(String, Expr)> {
         match self.resolved.var_resolutions.get(&span) {
-            Some(ResolvedVar::Global { name, .. }) => self.resolved.statics.get(name).cloned(),
+            Some(ResolvedVar::Global { name, .. }) => {
+                self.resolved.statics.get(name).map(|init| (name.clone(), init.clone()))
+            }
             _ => None,
+        }
+    }
+
+    /// A read of the static `name`: the one frozen value that the start-up code made, shared by
+    /// every process. Inside the value of another static it is built in place instead.
+    fn lower_static_use(&mut self, name: &str, init: &Expr, span: Span) -> ValueId {
+        if self.in_static_init {
+            return self.lower_expr(init);
+        }
+        let callee = self.emit_inst(SsaOp::GlobalRef("static_get".to_string()), None, span);
+        let key = self.current_func.new_value(None, span);
+        self.current_func.const_values.insert(key, LitVal::String(name.to_string()));
+        self.emit_inst(SsaOp::Call { callee, args: vec![key] }, None, span)
+    }
+
+    /// Start-up code of the program: freeze every static once, before anything runs.
+    fn emit_static_inits(&mut self) {
+        let mut statics: Vec<(String, Expr)> =
+            self.resolved.statics.iter().map(|(name, init)| (name.clone(), init.clone())).collect();
+        statics.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, init) in statics {
+            let span = init.span();
+            self.in_static_init = true;
+            let value = self.lower_expr(&init);
+            self.in_static_init = false;
+            let callee = self.emit_inst(SsaOp::GlobalRef("static_init".to_string()), None, span);
+            let key = self.current_func.new_value(None, span);
+            self.current_func.const_values.insert(key, LitVal::String(name));
+            self.emit_inst(SsaOp::Call { callee, args: vec![key, value] }, None, span);
         }
     }
 
@@ -670,8 +708,8 @@ impl<'a> SsaBuilder<'a> {
                 }
                 if let Some(val) = self.get_var(name) {
                     val
-                } else if let Some(init) = self.static_init(span) {
-                    self.lower_expr(&init)
+                } else if let Some((compiled, init)) = self.static_init(span) {
+                    self.lower_static_use(&compiled, &init, span)
                 } else if let Some(lit) = match self.resolved.var_resolutions.get(&span) {
                     Some(ResolvedVar::Global { name: compiled, .. }) => {
                         self.resolved.top_level_consts.get(compiled)
@@ -836,7 +874,8 @@ impl<'a> SsaBuilder<'a> {
                 {
                     // `module.name`
                     if let Some(init) = self.resolved.statics.get(name).cloned() {
-                        self.lower_expr(&init)
+                        let compiled = name.clone();
+                        self.lower_static_use(&compiled, &init, span)
                     } else if let Some(lit) = self.resolved.top_level_consts.get(name) {
                         let val = self.current_func.new_value(Some(field.clone()), span);
                         self.current_func.const_values.insert(val, lit.clone());

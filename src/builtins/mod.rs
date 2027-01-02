@@ -123,6 +123,36 @@ impl Builtins {
             doc: "Copies an array of Int, Float or Bool into a shared array, or a struct of them into a shared struct, which every process it is sent to can read and change",
         });
 
+        // ── Frozen values and statics ────────────────────────────────────────
+        self.register(BuiltinFn {
+            name: "thaw",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "A copy of a frozen value that can be changed: `thaw(Origin)`. Other values are returned as they are",
+        });
+        self.register(BuiltinFn {
+            name: "is_frozen",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Bool,
+            doc: "Whether a value can never change: a static, or what `freeze` gave back",
+        });
+        self.register(BuiltinFn {
+            name: "static_init",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Internal: the start-up code freezes each `static` with this",
+        });
+        self.register(BuiltinFn {
+            name: "static_get",
+            param_types: vec![Type::String],
+            is_variadic: false,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(0)),
+            doc: "Internal: reads a `static`, the one frozen value every process shares",
+        });
+
         // ── IonVM TCP Networking Internals ───────────────────────────────────
         self.register(BuiltinFn {
             name: "tcp_listen",

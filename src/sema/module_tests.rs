@@ -555,7 +555,7 @@ fn static_objects_are_read_through_the_namespace_and_by_name() {
         ("geo.mesh", GEO_STATICS),
         (
             "main.mesh",
-            "import \"geo\"\nstatic Local = (a: 10)\nfn main() -> Int:\n    let mine = geo.Origin\n    mine.x = 100\n    return geo.Origin.x * 1000 + geo.Pts[2] * 100 + geo.norm2() + Local.a + geo.Both.o.y + mine.x - 5\n",
+            "import \"geo\"\nstatic Local = (a: 10)\nfn main() -> Int:\n    let mine = thaw(geo.Origin)\n    mine.x = 100\n    return geo.Origin.x * 1000 + geo.Pts[2] * 100 + geo.norm2() + Local.a + geo.Both.o.y + mine.x - 5\n",
         ),
     ]);
     // `mine` is a copy, so changing it leaves `geo.Origin` alone.
@@ -578,7 +578,7 @@ fn static_objects_can_be_destructured_out_of_an_import() {
 fn static_in_a_module_without_main_and_with_an_array_copy() {
     let value = run_project(&[(
         "main.mesh",
-        "static A = [10, 20]\nfn main() -> Int:\n    let s = A\n    s[0] = 99\n    return A[0] * 1000 + s[0]\n",
+        "static A = [10, 20]\nfn main() -> Int:\n    let s = thaw(A)\n    s[0] = 99\n    return A[0] * 1000 + s[0]\n",
     )]);
     assert_eq!(value, Value::Int(10099));
 }
@@ -618,4 +618,38 @@ fn a_static_and_another_name_clash() {
         "static O = (x: 2)\nstatic O = (x: 3)\nfn main() -> Int:\n    return 0\n",
     )]);
     assert!(error.contains("Duplicate declaration of 'O'"), "{error}");
+}
+
+/// Run a one-file program and give the process's error instead of panicking. The interpreter
+/// tracks frozen-ness, so this does not also run native code.
+fn run_error(source: &str) -> Result<Value, String> {
+    use vmm::vm::IonVM;
+    let (dir, result) = project(&[("main.mesh", source)]);
+    let bytecode = result.unwrap_or_else(|e| panic!("does not compile: {}", e));
+    let mut vm = IonVM::new(bytecode).map_err(|_| "vm init".to_string())?;
+    let outcome = vm.run().map(|_| vm.entrypoint_return().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome
+}
+
+#[test]
+fn a_static_is_frozen_and_another_process_reads_it() {
+    let value = run_project(&[(
+        "main.mesh",
+        "static Cfg = (port: 8080, names: [1, 2, 3])\nfn worker():\n    send(0, Cfg.port + Cfg.names[2])\nfn main() -> Int:\n    spawn worker()\n    return receive()\n",
+    )]);
+    assert_eq!(format!("{value:?}"), "Int(8083)");
+    // Frozen-ness is tracked by the interpreter; native code holds a copy that can change.
+    let frozen = run_error("static Cfg = (port: 1)\nfn main() -> Int:\n    if is_frozen(Cfg):\n        return 1\n    return 0\n");
+    assert_eq!(format!("{:?}", frozen.unwrap()), "Int(1)");
+}
+
+#[test]
+fn changing_a_copy_of_a_static_needs_thaw() {
+    let error = run_error("static A = [10, 20]\nfn main() -> Int:\n    let s = A\n    s[0] = 99\n    return s[0]\n")
+        .unwrap_err();
+    assert!(error.contains("frozen"), "{error}");
+    let error = run_error("static O = (x: 1)\nfn main() -> Int:\n    let o = O\n    o.x = 2\n    return o.x\n")
+        .unwrap_err();
+    assert!(error.contains("frozen"), "{error}");
 }
