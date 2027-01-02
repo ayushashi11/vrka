@@ -14,6 +14,13 @@ pub struct LoopCtx {
     pub break_bbs: Vec<BlockId>,
 }
 
+/// One step into a shared static: a field, or an item whose index is already worked out.
+#[derive(Clone)]
+enum SharedStep {
+    Field(String),
+    Index(ValueId),
+}
+
 pub struct SsaBuilder<'a> {
     pub resolved: &'a ResolvedProgram,
     pub compiled_name: String,
@@ -453,11 +460,155 @@ impl<'a> SsaBuilder<'a> {
         if self.in_static_init {
             return self.lower_expr(init);
         }
+        if self.resolved.shared_statics.contains(name) {
+            // A read of a `shared static` is a snapshot of its cell: a frozen value.
+            let key = self.str_const(name, span);
+            let cell = self.call_builtin("shared_static", vec![key], span);
+            return self.call_builtin("cell_get", vec![cell], span);
+        }
         let getter = if self.resolved.frozen_statics.contains(name) { "static_get_frozen" } else { "static_get" };
         let callee = self.emit_inst(SsaOp::GlobalRef(getter.to_string()), None, span);
         let key = self.current_func.new_value(None, span);
         self.current_func.const_values.insert(key, LitVal::String(name.to_string()));
         self.emit_inst(SsaOp::Call { callee, args: vec![key] }, None, span)
+    }
+
+    fn str_const(&mut self, text: &str, span: Span) -> ValueId {
+        let key = self.current_func.new_value(None, span);
+        self.current_func.const_values.insert(key, LitVal::String(text.to_string()));
+        key
+    }
+
+    fn call_builtin(&mut self, name: &str, args: Vec<ValueId>, span: Span) -> ValueId {
+        let callee = self.emit_inst(SsaOp::GlobalRef(name.to_string()), None, span);
+        self.emit_inst(SsaOp::Call { callee, args }, None, span)
+    }
+
+    /// The compiled name of the `shared static` that `expr` itself names (`X` or `m.X`).
+    fn shared_root(&self, expr: &Expr) -> Option<String> {
+        if !matches!(expr, Expr::Ident(..) | Expr::FieldAccess { .. }) {
+            return None;
+        }
+        match self.resolved.var_resolutions.get(&expr.span()) {
+            Some(ResolvedVar::Global { name, .. }) if self.resolved.shared_statics.contains(name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether `expr` is a shared static or a field or item inside one.
+    fn is_shared_target(&self, expr: &Expr) -> bool {
+        if self.shared_root(expr).is_some() {
+            return true;
+        }
+        match expr {
+            Expr::FieldAccess { base, .. } | Expr::Index { base, .. } => self.is_shared_target(base),
+            _ => false,
+        }
+    }
+
+    fn shared_path(&mut self, expr: &Expr, steps: &mut Vec<SharedStep>) -> Option<String> {
+        if let Some(name) = self.shared_root(expr) {
+            return Some(name);
+        }
+        match expr {
+            Expr::FieldAccess { base, field, .. } => {
+                let root = self.shared_path(base, steps)?;
+                steps.push(SharedStep::Field(field.clone()));
+                Some(root)
+            }
+            Expr::Index { base, index, .. } => {
+                let root = self.shared_path(base, steps)?;
+                let index = self.lower_expr(index);
+                steps.push(SharedStep::Index(index));
+                Some(root)
+            }
+            _ => None,
+        }
+    }
+
+    /// The edit of a change to a shared static, done on a private copy: `snap` is the frozen
+    /// snapshot, the result is the value to store.
+    fn apply_shared_edit(&mut self, snap: ValueId, steps: &[SharedStep], op: Option<BinOp>, rhs: ValueId, span: Span) -> ValueId {
+        let Some((last, inner)) = steps.split_last() else {
+            return match op {
+                Some(op) => self.emit_inst(SsaOp::Binary(op, snap, rhs), None, span),
+                None => rhs,
+            };
+        };
+        let copy = self.call_builtin("thaw", vec![snap], span);
+        let mut cur = copy;
+        for step in inner {
+            cur = match step {
+                SharedStep::Field(field) => {
+                    self.emit_inst(SsaOp::FieldAccess { base: cur, field: field.clone() }, Some(field.clone()), span)
+                }
+                SharedStep::Index(index) => self.emit_inst(SsaOp::Index { base: cur, index: *index }, None, span),
+            };
+        }
+        match last {
+            SharedStep::Field(field) => {
+                let new = match op {
+                    Some(op) => {
+                        let old = self.emit_inst(SsaOp::FieldAccess { base: cur, field: field.clone() }, Some(field.clone()), span);
+                        self.emit_inst(SsaOp::Binary(op, old, rhs), None, span)
+                    }
+                    None => rhs,
+                };
+                self.emit_void_inst(SsaOp::StoreField { base: cur, field: field.clone(), val: new }, span);
+            }
+            SharedStep::Index(index) => {
+                let new = match op {
+                    Some(op) => {
+                        let old = self.emit_inst(SsaOp::Index { base: cur, index: *index }, None, span);
+                        self.emit_inst(SsaOp::Binary(op, old, rhs), None, span)
+                    }
+                    None => rhs,
+                };
+                self.emit_void_inst(SsaOp::StoreIndex { base: cur, index: *index, val: new }, span);
+            }
+        }
+        copy
+    }
+
+    /// `X.a.b = v`, `X.n += 1` and `X = v` on a `shared static` X. The change is made on a copy of
+    /// a snapshot and stored by compare-and-swap, and the whole thing runs again if another writer
+    /// got in first (so the right-hand side is worked out once, before). With `exclusive` it runs
+    /// once, holding the cell: a writer that finds it held waits, and one that dies frees it.
+    /// `false` if the target is not a shared static.
+    fn lower_shared_assign(&mut self, target: &Expr, op: Option<BinOp>, val: &Expr, exclusive: bool, span: Span) -> bool {
+        if !self.is_shared_target(target) {
+            return false;
+        }
+        let rhs = self.lower_expr(val);
+        let mut steps = Vec::new();
+        let name = self.shared_path(target, &mut steps).expect("checked above");
+        let key = self.str_const(&name, span);
+        if exclusive {
+            let cell = self.call_builtin("shared_static", vec![key], span);
+            let guard = self.call_builtin("cell_lock", vec![cell], span);
+            let snap = self.call_builtin("cell_read", vec![guard], span);
+            let new = self.apply_shared_edit(snap, &steps, op, rhs, span);
+            self.call_builtin("cell_unlock", vec![guard, new], span);
+            return true;
+        }
+        let before = self.current_bb;
+        let retry = self.new_block("cas_retry");
+        let done = self.new_block("cas_done");
+        let defs = self.var_defs[&before].clone();
+        self.var_defs.insert(retry, defs.clone());
+        self.var_defs.insert(done, defs);
+        self.goto(before, retry, span);
+        self.current_bb = retry;
+        let cell = self.call_builtin("shared_static", vec![key], span);
+        let snap = self.call_builtin("cell_get", vec![cell], span);
+        let new = self.apply_shared_edit(snap, &steps, op, rhs, span);
+        let stored = self.call_builtin("cell_swap_if", vec![cell, snap, new], span);
+        self.current_func.block_mut(retry).terminator =
+            SsaTerminator::Branch { cond: stored, then_bb: done, else_bb: retry, span };
+        self.current_func.block_mut(done).predecessors.push(retry);
+        self.current_func.block_mut(retry).predecessors.push(retry);
+        self.current_bb = done;
+        true
     }
 
     /// Start-up code of the program: freeze every static once, before anything runs.
@@ -470,10 +621,9 @@ impl<'a> SsaBuilder<'a> {
             self.in_static_init = true;
             let value = self.lower_expr(&init);
             self.in_static_init = false;
-            let callee = self.emit_inst(SsaOp::GlobalRef("static_init".to_string()), None, span);
-            let key = self.current_func.new_value(None, span);
-            self.current_func.const_values.insert(key, LitVal::String(name));
-            self.emit_inst(SsaOp::Call { callee, args: vec![key, value] }, None, span);
+            let init_fn = if self.resolved.shared_statics.contains(&name) { "shared_static_init" } else { "static_init" };
+            let key = self.str_const(&name, span);
+            self.call_builtin(init_fn, vec![key, value], span);
         }
     }
 
@@ -488,7 +638,10 @@ impl<'a> SsaBuilder<'a> {
                 let val = self.lower_expr(init);
                 self.declare_var(name, val);
             }
-            Stmt::Assign { target, val, span } => {
+            Stmt::Assign { target, val, span, exclusive } => {
+                if self.lower_shared_assign(target, None, val, *exclusive, *span) {
+                    return;
+                }
                 let rhs_val = self.lower_expr(val);
                 match target {
                     Expr::Ident(name, target_span) => {
@@ -525,7 +678,11 @@ impl<'a> SsaBuilder<'a> {
                 op,
                 val,
                 span,
+                exclusive,
             } => {
+                if self.lower_shared_assign(target, Some(*op), val, *exclusive, *span) {
+                    return;
+                }
                 let rhs_val = self.lower_expr(val);
                 match target {
                     Expr::Ident(name, target_span) => {

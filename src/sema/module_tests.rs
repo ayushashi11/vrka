@@ -654,3 +654,47 @@ fn run_error(source: &str) -> Result<Value, String> {
     let _ = std::fs::remove_dir_all(&dir);
     outcome
 }
+
+// ── `shared static`: one value for every process, changed by compare-and-swap ──────────
+
+#[test]
+fn a_shared_static_is_one_value_every_process_sees() {
+    let value = run_project(&[(
+        "main.mesh",
+        "shared static Cfg = (port: 8080, names: [1, 2, 3])\nfn worker():\n    Cfg.port += 1\n    Cfg.names[0] = 7\n    send(0, 1)\nfn main() -> Int:\n    spawn worker()\n    let done = receive()\n    return Cfg.port * 100 + Cfg.names[0] + done\n",
+    )]);
+    // The worker's change is seen here (plain `static` would have kept it in the worker).
+    assert_eq!(value, Value::Int(808_108));
+}
+
+#[test]
+fn no_update_to_a_shared_static_is_lost_under_contention() {
+    let worker = "fn worker(me: Int):\n    let i = 0\n    while i < 40:\n        Counter.n += 1\n        Counter.by[me] += 1\n        i = i + 1\n    send(0, 1)\n";
+    let main = "fn main() -> Int:\n    spawn worker(0)\n    spawn worker(1)\n    spawn worker(2)\n    spawn worker(3)\n    let k = 0\n    while k < 4:\n        receive()\n        k = k + 1\n    return Counter.n * 1000 + Counter.by[0] + Counter.by[1] + Counter.by[2] + Counter.by[3]\n";
+    let source = format!("shared static Counter = (n: 0, by: [0, 0, 0, 0])\n{worker}{main}");
+    let value = run_project(&[("main.mesh", &source)]);
+    assert_eq!(value, Value::Int(160_000 + 160));
+}
+
+#[test]
+fn an_exclusive_update_waits_for_the_holder_and_loses_nothing() {
+    let source = "shared static Counter = (n: 0)\nfn worker():\n    let i = 0\n    while i < 40:\n        exclusive Counter.n += 1\n        i = i + 1\n    send(0, 1)\nfn main() -> Int:\n    spawn worker()\n    spawn worker()\n    spawn worker()\n    let k = 0\n    while k < 3:\n        receive()\n        k = k + 1\n    return Counter.n\n";
+    let value = run_project(&[("main.mesh", source)]);
+    assert_eq!(value, Value::Int(120));
+}
+
+#[test]
+fn a_signal_wakes_one_waiter_per_firing_and_a_firing_with_no_waiter_is_lost() {
+    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    let v = claim_value(claim)\n    claim_done(claim)\n    send(0, v)\nfn main() -> Int:\n    let s = signal()\n    let lost = signal_fire(s, 9)\n    spawn worker(s)\n    spawn worker(s)\n    let got = 0\n    let woken = 0\n    while woken < 2:\n        if signal_fire(s, 5):\n            got = got + receive()\n            woken = woken + 1\n    return got * 10 + woken\n";
+    // `lost` fired before anybody waited, so it woke nobody and no 9 arrives.
+    let value = run_project(&[("main.mesh", source)]);
+    assert_eq!(value, Value::Int(102));
+}
+
+#[test]
+fn a_claim_dropped_without_done_passes_the_firing_to_the_next_waiter() {
+    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    send(0, 1)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(s, 1)\n    let a = receive()\n    let b = receive()\n    return a + b\n";
+    // One firing only: the first worker ends without `claim_done`, so the VM fires it again.
+    let value = run_project(&[("main.mesh", source)]);
+    assert_eq!(value, Value::Int(2));
+}

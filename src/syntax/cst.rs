@@ -321,17 +321,22 @@ pub enum Stmt {
         is_static: bool,
         /// `static const`: the frozen value itself, shared by every process and read-only.
         frozen: bool,
+        /// `shared static`: one value for every process, in a cell, changed by compare-and-swap.
+        shared: bool,
         span: Span,
     },
     Assign {
         target: Expr,
         val: Expr,
+        /// `exclusive X.a = v`: change a shared static while holding it, not by compare-and-swap.
+        exclusive: bool,
         span: Span,
     },
     AugAssign {
         target: Expr,
         op: BinOp,
         val: Expr,
+        exclusive: bool,
         span: Span,
     },
     While {

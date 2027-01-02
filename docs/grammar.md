@@ -260,6 +260,23 @@ names a namespace of the compiler.
     shared across the boundary), so the run-time refusal is the interpreter's. A plain `static`
     is one instance for each native run of a process; interpreted and native code in one process
     don't share it yet.
+  * `shared static Cfg = (port: 8080, names: [1, 2])` is one value for every process, in a cell.
+    Reading `Cfg` (or `Cfg.port`) is a snapshot: a frozen value, so it never changes under you.
+    `Cfg.port = 9`, `Cfg.port += 1`, `Cfg.names[0] = 7` and `Cfg = (...)` make a private copy of
+    the snapshot, change it and store it only if the cell still holds that snapshot (compare and
+    swap); if another process got in first, the change runs again. The right-hand side is worked
+    out once. Because the change is made on a copy of the whole value, a large shared static
+    costs a copy per change.
+  * `exclusive Cfg.port += 1` does the same change once, holding the cell: another writer waits
+    (it does not spin) and a holder that dies releases it. A plain change never waits; it only
+    loses the race and runs again, but it is also not held back by a slow holder.
+  * A `shared static` can't hold a function, a handle or a shared array or struct.
+  * Functions that use `shared static` or signals run in the interpreter, also with `--native`.
+* Signals (built-ins): `let s = signal()`; `signal_fire(s)` or `signal_fire(s, v)` wakes the
+  oldest process waiting on `s` and nobody else, and gives whether anyone was waiting (a firing
+  with nobody waiting is lost). `let c = signal_wait(s)` waits to be woken and gives a claim;
+  `claim_value(c)` is `v` (frozen) and `claim_done(c)` says the firing is used up. A claim that
+  is dropped without `claim_done`, as when its process ends, passes the firing to the next waiter.
   * A plain `const` holding a record or array is an error when the module has `main`; use
     `static`. (In a module without `main` the top-level statements are `main`'s body, where
     any `const` is a local.)
