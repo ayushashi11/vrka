@@ -555,11 +555,12 @@ fn static_objects_are_read_through_the_namespace_and_by_name() {
         ("geo.mesh", GEO_STATICS),
         (
             "main.mesh",
-            "import \"geo\"\nstatic Local = (a: 10)\nfn main() -> Int:\n    let mine = thaw(geo.Origin)\n    mine.x = 100\n    return geo.Origin.x * 1000 + geo.Pts[2] * 100 + geo.norm2() + Local.a + geo.Both.o.y + mine.x - 5\n",
+            "import \"geo\"\nstatic Local = (a: 10)\nfn main() -> Int:\n    geo.Origin.x = 100\n    return geo.Origin.x + geo.norm2() + geo.Both.o.x * 100000 + Local.a\n",
         ),
     ]);
-    // `mine` is a copy, so changing it leaves `geo.Origin` alone.
-    assert_eq!(value, Value::Int(3434));
+    // The change is to this process's one instance, which `geo.norm2` reads too; `Both` was built
+    // from the template, so it still holds 3.
+    assert_eq!(value, Value::Int(310126));
 }
 
 #[test]
@@ -575,28 +576,50 @@ fn static_objects_can_be_destructured_out_of_an_import() {
 }
 
 #[test]
-fn static_in_a_module_without_main_and_with_an_array_copy() {
+fn static_in_a_module_without_main_is_one_instance_a_variable_can_alias() {
     let value = run_project(&[(
         "main.mesh",
-        "static A = [10, 20]\nfn main() -> Int:\n    let s = thaw(A)\n    s[0] = 99\n    return A[0] * 1000 + s[0]\n",
+        "static A = [10, 20]\nfn main() -> Int:\n    let s = A\n    s[0] = 99\n    return A[0] * 1000 + s[0]\n",
     )]);
-    assert_eq!(value, Value::Int(10099));
+    assert_eq!(value, Value::Int(99099));
 }
 
 #[test]
-fn a_static_cannot_be_assigned_to() {
+fn a_static_can_be_assigned_to_and_the_change_stays_in_this_process() {
+    let value = run_project(&[(
+        "main.mesh",
+        "static Cfg = (port: 8080, names: [1, 2, 3])\nfn bump():\n    Cfg.port += 1\n    Cfg.names[0] = 7\nfn worker():\n    Cfg.port = 9\n    send(0, Cfg.port)\nfn main() -> Int:\n    bump()\n    bump()\n    spawn worker()\n    let got = receive()\n    return got * 1000000 + Cfg.port * 10 + Cfg.names[0]\n",
+    )]);
+    // `bump` twice in main: 8082 and 7. The worker had its own copy: it set 9 and main never saw it.
+    assert_eq!(value, Value::Int(9_000_000 + 80_820 + 7));
+}
+
+#[test]
+fn a_static_const_is_frozen_shared_and_cannot_be_assigned_to() {
+    let value = run_project(&[(
+        "main.mesh",
+        "static const Cfg = (port: 8080, names: [1, 2, 3])\nfn worker():\n    send(0, Cfg.port + Cfg.names[2])\nfn main() -> Int:\n    spawn worker()\n    return receive() + Cfg.names[0]\n",
+    )]);
+    assert_eq!(value, Value::Int(8084));
+    // Frozen-ness is tracked by the interpreter; native code holds a copy that can change.
+    let frozen = run_error("static const Cfg = (port: 1)\nfn main() -> Int:\n    if is_frozen(Cfg):\n        return 1\n    return 0\n");
+    assert_eq!(format!("{:?}", frozen.unwrap()), "Int(1)");
     for body in ["O.x = 1", "O.x += 1", "O.a[0] = 1", "O.a[0] += 1"] {
         let error = compile_error(&[(
             "main.mesh",
-            &format!("static O = (x: 1, a: [1])\nfn main() -> Int:\n    {body}\n    return 0\n"),
+            &format!("static const O = (x: 1, a: [1])\nfn main() -> Int:\n    {body}\n    return 0\n"),
         )]);
-        assert!(error.contains("A static cannot be assigned to"), "{body}: {error}");
+        assert!(error.contains("A static const cannot be assigned to"), "{body}: {error}");
     }
     let error = compile_error(&[
-        ("geo.mesh", "static Origin = (x: 1)\n"),
+        ("geo.mesh", "static const Origin = (x: 1)\n"),
         ("main.mesh", "import \"geo\"\nfn main() -> Int:\n    geo.Origin.x = 2\n    return 0\n"),
     ]);
-    assert!(error.contains("A static cannot be assigned to"), "{error}");
+    assert!(error.contains("A static const cannot be assigned to"), "{error}");
+    let changed = run_error("static const A = [10, 20]\nfn main() -> Int:\n    let s = A\n    s[0] = 99\n    return s[0]\n");
+    assert!(changed.unwrap_err().contains("frozen"));
+    let thawed = run_error("static const A = [10, 20]\nfn main() -> Int:\n    let s = thaw(A)\n    s[0] = 99\n    return A[0] * 1000 + s[0]\n");
+    assert_eq!(format!("{:?}", thawed.unwrap()), "Int(10099)");
 }
 
 #[test]
@@ -630,26 +653,4 @@ fn run_error(source: &str) -> Result<Value, String> {
     let outcome = vm.run().map(|_| vm.entrypoint_return().unwrap());
     let _ = std::fs::remove_dir_all(&dir);
     outcome
-}
-
-#[test]
-fn a_static_is_frozen_and_another_process_reads_it() {
-    let value = run_project(&[(
-        "main.mesh",
-        "static Cfg = (port: 8080, names: [1, 2, 3])\nfn worker():\n    send(0, Cfg.port + Cfg.names[2])\nfn main() -> Int:\n    spawn worker()\n    return receive()\n",
-    )]);
-    assert_eq!(format!("{value:?}"), "Int(8083)");
-    // Frozen-ness is tracked by the interpreter; native code holds a copy that can change.
-    let frozen = run_error("static Cfg = (port: 1)\nfn main() -> Int:\n    if is_frozen(Cfg):\n        return 1\n    return 0\n");
-    assert_eq!(format!("{:?}", frozen.unwrap()), "Int(1)");
-}
-
-#[test]
-fn changing_a_copy_of_a_static_needs_thaw() {
-    let error = run_error("static A = [10, 20]\nfn main() -> Int:\n    let s = A\n    s[0] = 99\n    return s[0]\n")
-        .unwrap_err();
-    assert!(error.contains("frozen"), "{error}");
-    let error = run_error("static O = (x: 1)\nfn main() -> Int:\n    let o = O\n    o.x = 2\n    return o.x\n")
-        .unwrap_err();
-    assert!(error.contains("frozen"), "{error}");
 }

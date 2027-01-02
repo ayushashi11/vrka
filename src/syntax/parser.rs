@@ -647,6 +647,7 @@ impl<'a> Parser<'a> {
             TokenKind::Const | TokenKind::Static => {
                 let kw = self.advance();
                 let is_static = kw.kind == TokenKind::Static;
+                let frozen = is_static && self.match_token(&TokenKind::Const);
                 let name = self.parse_ident_name()?;
                 let type_ann = if self.match_token(&TokenKind::Colon) {
                     Some(self.parse_type_ann()?)
@@ -664,6 +665,7 @@ impl<'a> Parser<'a> {
                     type_ann,
                     init,
                     is_static,
+                    frozen,
                     span,
                 })
             }

@@ -316,8 +316,11 @@ pub enum Stmt {
         name: String,
         type_ann: Option<TypeAnn>,
         init: Expr,
-        /// `static`: a module-level object built from literals, never assigned to.
+        /// `static` (or `static const`): a module-level object built from literals, records and
+        /// arrays, made once when the program starts.
         is_static: bool,
+        /// `static const`: the frozen value itself, shared by every process and read-only.
+        frozen: bool,
         span: Span,
     },
     Assign {

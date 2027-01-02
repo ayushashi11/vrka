@@ -446,13 +446,15 @@ impl<'a> SsaBuilder<'a> {
         }
     }
 
-    /// A read of the static `name`: the one frozen value that the start-up code made, shared by
-    /// every process. Inside the value of another static it is built in place instead.
+    /// A read of the static `name`: the process's own mutable instance (made from the frozen
+    /// template on its first read and kept), or for a `static const` the one shared frozen value.
+    /// Inside the value of another static it is built in place instead.
     fn lower_static_use(&mut self, name: &str, init: &Expr, span: Span) -> ValueId {
         if self.in_static_init {
             return self.lower_expr(init);
         }
-        let callee = self.emit_inst(SsaOp::GlobalRef("static_get".to_string()), None, span);
+        let getter = if self.resolved.frozen_statics.contains(name) { "static_get_frozen" } else { "static_get" };
+        let callee = self.emit_inst(SsaOp::GlobalRef(getter.to_string()), None, span);
         let key = self.current_func.new_value(None, span);
         self.current_func.const_values.insert(key, LitVal::String(name.to_string()));
         self.emit_inst(SsaOp::Call { callee, args: vec![key] }, None, span)

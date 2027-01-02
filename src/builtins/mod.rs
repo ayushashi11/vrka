@@ -150,7 +150,14 @@ impl Builtins {
             param_types: vec![Type::String],
             is_variadic: false,
             ret_type: Type::Var(crate::types::ty::TypeVarId(0)),
-            doc: "Internal: reads a `static`, the one frozen value every process shares",
+            doc: "Internal: reads a `static`: this process's own instance, made from the frozen template on first use",
+        });
+        self.register(BuiltinFn {
+            name: "static_get_frozen",
+            param_types: vec![Type::String],
+            is_variadic: false,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(0)),
+            doc: "Internal: reads a `static const`, the one frozen value every process shares",
         });
 
         // ── IonVM TCP Networking Internals ───────────────────────────────────

@@ -41,8 +41,11 @@ pub struct ResolvedProgram {
     pub structs: Vec<ResolvedStruct>,
     pub enums: Vec<ResolvedEnum>,
     pub top_level_consts: HashMap<String, LitVal>,
-    /// `static` objects by compiled name; each use site builds a fresh copy of the value.
+    /// `static` objects by compiled name: each process gets its own mutable instance, made from a
+    /// frozen template the first time it reads it.
     pub statics: HashMap<String, Expr>,
+    /// The `static const` ones among them: read-only, and one shared frozen value.
+    pub frozen_statics: std::collections::HashSet<String>,
     pub imported_modules: Vec<Module>,
     /// The entry module, with type names replaced by their canonical names.
     pub module: Module,
@@ -55,6 +58,7 @@ pub struct Resolver {
     pub completed_functions: Vec<ResolvedFunction>,
     pub top_level_consts: HashMap<String, LitVal>,
     pub statics: HashMap<String, Expr>,
+    pub frozen_statics: std::collections::HashSet<String>,
     pub loader: ModuleLoader,
     pub imported_modules: Vec<Module>,
     /// Import the prelude into every module (lowest priority). Off for bare `resolve`.
@@ -77,6 +81,7 @@ impl Resolver {
             completed_functions: Vec::new(),
             top_level_consts: HashMap::new(),
             statics: HashMap::new(),
+            frozen_statics: Default::default(),
             loader,
             imported_modules: Vec::new(),
             implicit_prelude: false,
@@ -165,10 +170,11 @@ impl Resolver {
                         name,
                         init,
                         is_static: true,
+                        frozen,
                         span,
                         ..
                     }) => {
-                        self.resolve_static(idx, name, init, *span).map_err(&in_file)?;
+                        self.resolve_static(idx, name, init, *frozen, *span).map_err(&in_file)?;
                     }
                     Item::Stmt(stmt) if idx == entry_idx => {
                         self.resolve_stmt(stmt)?;
@@ -269,6 +275,7 @@ impl Resolver {
             enums,
             top_level_consts: std::mem::take(&mut self.top_level_consts),
             statics: std::mem::take(&mut self.statics),
+            frozen_statics: std::mem::take(&mut self.frozen_statics),
             imported_modules: std::mem::take(&mut self.imported_modules),
             module: entry_module,
         })
@@ -336,12 +343,14 @@ impl Resolver {
     }
 
     /// A `static` is built from literals, records, arrays, tuples and earlier statics only, so
-    /// every use can build its own copy and nothing can change it.
+    /// start-up code can build and freeze it once. A `static const` is that frozen value; a plain
+    /// `static` gives each process its own mutable copy.
     fn resolve_static(
         &mut self,
         module: usize,
         name: &str,
         init: &Expr,
+        frozen: bool,
         span: Span,
     ) -> Result<(), SemaError> {
         self.resolve_expr(init)?;
@@ -352,6 +361,9 @@ impl Resolver {
             .and_then(|g| g.def_of_own(module, name))
             .map(|d| d.compiled.clone())
             .ok_or_else(|| SemaError::custom(format!("static '{name}' has no definition"), span))?;
+        if frozen {
+            self.frozen_statics.insert(compiled.clone());
+        }
         self.statics.insert(compiled, init.clone());
         Ok(())
     }
@@ -380,6 +392,14 @@ impl Resolver {
         }
     }
 
+    /// Whether `expr` names a `static const`.
+    fn frozen_root(&self, expr: &Expr) -> bool {
+        matches!(
+            self.var_resolutions.get(&expr.span()),
+            Some(ResolvedVar::Global { name, .. }) if self.frozen_statics.contains(name)
+        )
+    }
+
     /// Whether `expr` names a static, as `Origin` or `geo.Origin`.
     fn static_root(&self, expr: &Expr) -> bool {
         matches!(
@@ -388,13 +408,13 @@ impl Resolver {
         )
     }
 
-    /// Assigning to `Origin.x`, `geo.Origin.x` or `Origin.a[0]` changes a static.
+    /// Assigning to `K.x`, `geo.K.x` or `K.a[0]` changes a `static const`, which can't change.
     fn reject_static_target(&self, target: &Expr, assign_span: Span) -> Result<(), SemaError> {
         let mut cur = target;
         loop {
-            if self.static_root(cur) {
+            if self.frozen_root(cur) {
                 return Err(SemaError::custom(
-                    "A static cannot be assigned to; copy it into a variable first".to_string(),
+                    "A static const cannot be assigned to; use a plain static, or thaw a copy".to_string(),
                     assign_span,
                 ));
             }
