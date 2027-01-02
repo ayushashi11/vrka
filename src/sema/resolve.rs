@@ -816,9 +816,87 @@ impl Resolver {
             Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Expr(e) => {
                 self.resolve_expr(e)?;
+                if let Expr::Block(b) = e {
+                    self.check_wait_hold(b)?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// The compiled name of the `shared static` that `e` itself names, once resolved.
+    fn shared_root_of(&self, e: &Expr) -> Option<String> {
+        if !matches!(e, Expr::Ident(..) | Expr::FieldAccess { .. }) {
+            return None;
+        }
+        match self.var_resolutions.get(&e.span()) {
+            Some(ResolvedVar::Global { name, .. }) if self.shared_statics.contains(name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// The rules of a `wait sig until cond:` whose condition reads a `shared static`: the check and
+    /// the block run under the hold on every shared static the condition reads (locked in name order,
+    /// so waiters can't deadlock each other). The block may not wait, receive, spawn, leave early,
+    /// or change a shared static it does not hold: nothing in it can park or take another lock.
+    fn check_wait_hold(&self, outer: &Block) -> Result<(), SemaError> {
+        let is_marker = |s: &Stmt, name: &str| {
+            matches!(s, Stmt::Expr(Expr::Call { callee, .. }) if matches!(callee.as_ref(), Expr::Ident(n, _) if n == name))
+        };
+        let Some(i) = outer.stmts.iter().position(|s| is_marker(s, "__wait_body")) else { return Ok(()) };
+        let (Stmt::Expr(Expr::Call { args, .. }), Some(Stmt::Expr(Expr::Block(body)))) = (&outer.stmts[i], outer.stmts.get(i + 1)) else {
+            return Ok(());
+        };
+        let Some(cond) = args.last() else { return Ok(()) };
+        let mut held: Vec<String> = Vec::new();
+        crate::syntax::walk::expr(cond, false, &mut |e| {
+            if let Some(n) = self.shared_root_of(e) {
+                if !held.contains(&n) {
+                    held.push(n);
+                }
+            }
+        }, &mut |_| {});
+        if held.is_empty() {
+            return Ok(());
+        }
+        let found: std::cell::RefCell<Vec<(&'static str, Span)>> = Default::default();
+        crate::syntax::walk::block(body, false, &mut |e| match e {
+            Expr::Receive(s) => found.borrow_mut().push(("receive", *s)),
+            Expr::Spawn { span, .. } => found.borrow_mut().push(("spawn a process", *span)),
+            Expr::Match { selective: true, span, .. } => found.borrow_mut().push(("receive", *span)),
+            Expr::Call { callee, span, .. } => {
+                if let Expr::Ident(n, _) = callee.as_ref() {
+                    if matches!(n.as_str(), "ticket_wait" | "signal_wait" | "receive_enlist" | "__wait_hold" | "sleep") {
+                        found.borrow_mut().push(("wait", *span));
+                    }
+                }
+            }
+            _ => {}
+        }, &mut |st| match st {
+            Stmt::Return { span, .. } => found.borrow_mut().push(("return", *span)),
+            Stmt::Break(s) | Stmt::Continue(s) => found.borrow_mut().push(("break or continue", *s)),
+            Stmt::Assign { target, span, .. } | Stmt::AugAssign { target, span, .. } => {
+                let mut other = false;
+                crate::syntax::walk::expr(target, false, &mut |e| {
+                    if let Some(n) = self.shared_root_of(e) {
+                        if !held.contains(&n) {
+                            other = true;
+                        }
+                    }
+                }, &mut |_| {});
+                if other {
+                    found.borrow_mut().push(("change another shared static", *span));
+                }
+            }
+            _ => {}
+        });
+        match found.borrow().first() {
+            Some((what, at)) => Err(SemaError::custom(
+                format!("the block of a `wait until` runs while the shared static is held, so it may not {what}"),
+                *at,
+            )),
+            None => Ok(()),
+        }
     }
 
     fn check_and_resolve_assignment(

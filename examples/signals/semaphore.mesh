@@ -1,0 +1,37 @@
+# A counting semaphore with two permits and six users. `wait ... until` reads the shared static
+# `Sem`, so the check and the block run while `Sem` is held: two users can never both take the
+# last permit. A release puts the permit back and fires the signal once, waking one waiter.
+# Nobody spins: a user without a permit parks on the signal.
+shared static Sem = (free: 2, inside: 0, peak: 0)
+
+fn burn():
+    let i = 0
+    while i < 300:
+        i = i + 1
+
+fn user(sig, trigger):
+    wait sig until Sem.free > 0:
+        Sem.free -= 1
+        Sem.inside += 1
+        if Sem.inside > Sem.peak:
+            Sem.peak = Sem.inside
+    burn()
+    Sem.inside -= 1
+    Sem.free += 1
+    signal_fire(trigger)
+    send(0, 1)
+
+fn main() -> Int:
+    let (trigger, sig) = signal()
+    let i = 0
+    while i < 6:
+        spawn user(sig, trigger)
+        i = i + 1
+    let done = 0
+    while done < 6:
+        receive()
+        done = done + 1
+    # Never more than two inside, and every permit is back.
+    if Sem.peak <= 2 and Sem.free == 2:
+        return 1
+    return 0

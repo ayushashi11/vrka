@@ -1,0 +1,49 @@
+# A pool of two slots. `wait ... until` takes a free slot in one step: the block picks the slot
+# and marks it taken while `Pool` is held, so two users never get the same one.
+shared static Pool = (a: 1, b: 1)
+shared static Use = (in_a: 0, in_b: 0, clash: 0)
+
+fn burn():
+    let i = 0
+    while i < 300:
+        i = i + 1
+
+fn user(sig, trigger):
+    let slot = 0
+    wait sig until Pool.a + Pool.b > 0:
+        if Pool.a > 0:
+            Pool.a = 0
+            slot = 1
+        else:
+            Pool.b = 0
+            slot = 2
+    if slot == 1:
+        Use.in_a += 1
+        burn()
+        if Use.in_a > 1:
+            Use.clash += 1
+        Use.in_a -= 1
+        Pool.a = 1
+    else:
+        Use.in_b += 1
+        burn()
+        if Use.in_b > 1:
+            Use.clash += 1
+        Use.in_b -= 1
+        Pool.b = 1
+    signal_fire(trigger)
+    send(0, 1)
+
+fn main() -> Int:
+    let (trigger, sig) = signal()
+    let i = 0
+    while i < 6:
+        spawn user(sig, trigger)
+        i = i + 1
+    let done = 0
+    while done < 6:
+        receive()
+        done = done + 1
+    if Use.clash == 0 and Pool.a + Pool.b == 2:
+        return 1
+    return 0

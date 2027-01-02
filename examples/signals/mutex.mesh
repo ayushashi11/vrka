@@ -1,0 +1,34 @@
+# A mutex: one permit. The user reads `Total`, spends some time, and writes it back; without the
+# lock two users would read the same value and one addition would be lost.
+shared static Lock = (held: 0)
+shared static Total = (n: 0)
+
+fn burn():
+    let i = 0
+    while i < 200:
+        i = i + 1
+
+fn user(sig, trigger):
+    let k = 0
+    while k < 5:
+        wait sig until Lock.held == 0:
+            Lock.held = 1
+        let v = Total.n
+        burn()
+        Total.n = v + 1
+        Lock.held = 0
+        signal_fire(trigger)
+        k = k + 1
+    send(0, 1)
+
+fn main() -> Int:
+    let (trigger, sig) = signal()
+    let i = 0
+    while i < 4:
+        spawn user(sig, trigger)
+        i = i + 1
+    let done = 0
+    while done < 4:
+        receive()
+        done = done + 1
+    return Total.n

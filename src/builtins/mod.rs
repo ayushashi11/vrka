@@ -210,6 +210,48 @@ impl Builtins {
             doc: "Internal: the value under a write hold",
         });
         self.register(BuiltinFn {
+            name: "cell_store",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Internal: store into a cell under the writer's hold, keeping the hold",
+        });
+        self.register(BuiltinFn {
+            name: "__wait_hold",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "Internal (`wait until`): take the hold on the shared static the condition reads, if any",
+        });
+        self.register(BuiltinFn {
+            name: "__wait_drop",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Internal (`wait until`): let go of that hold before parking",
+        });
+        self.register(BuiltinFn {
+            name: "__wait_body",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Internal (`wait until`): the block that follows runs under that hold",
+        });
+        self.register(BuiltinFn {
+            name: "__wait_end",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Internal (`wait until`): the block is done, let go of the hold",
+        });
+        self.register(BuiltinFn {
+            name: "cell_release",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Internal: let go of the writer's hold without storing",
+        });
+        self.register(BuiltinFn {
             name: "cell_unlock",
             param_types: vec![],
             is_variadic: true,

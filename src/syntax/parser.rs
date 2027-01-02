@@ -955,11 +955,25 @@ impl<'a> Parser<'a> {
         let base = kw.span;
         self.synth += 1;
         let id = self.synth;
-        let (sig, go, ticket, claim) = (format!("__ws{id}"), format!("__wg{id}"), format!("__wt{id}"), format!("__wc{id}"));
+        let (sig, go, ticket, claim, hold) =
+            (format!("__ws{id}"), format!("__wg{id}"), format!("__wt{id}"), format!("__wc{id}"), format!("__wh{id}"));
         let set_go = |p: &mut Self| {
             let target = p.synth_ident(&go, base);
             let val = Expr::Literal(LitVal::Bool(true), p.synth_span(base));
             Stmt::Assign { target, val, optimistic: false, span: p.synth_span(base) }
+        };
+        // `__wait_*` markers: the checker and the lowering give them their meaning. With a shared
+        // static in the condition, the condition is checked and the block runs under the hold on
+        // that static (taken before each check, let go before parking). Without one they do nothing.
+        let take_hold = |p: &mut Self| {
+            let target = p.synth_ident(&hold, base);
+            let callee = p.synth_ident("__wait_hold", base);
+            let val = Expr::Call { callee: Box::new(callee), args: vec![cond.clone()], span: p.synth_span(base) };
+            Stmt::Assign { target, val, optimistic: false, span: p.synth_span(base) }
+        };
+        let marker = |p: &mut Self, name: &str| {
+            let h = p.synth_ident(&hold, base);
+            p.call_stmt(name, vec![h, cond.clone()], base)
         };
         // The pieces of one round.
         let enlist = {
@@ -990,20 +1004,32 @@ impl<'a> Parser<'a> {
             Stmt::Expr(Expr::If { cond: Box::new(closed_test), then_branch, else_branch: None, span: self.synth_span(base) })
         };
         let release = { let a = self.synth_ident(&claim, base); self.call_stmt("claim_release", vec![a], base) };
-        let second = self.if_stmt(cond.clone(), second_yes, vec![fail_if_closed, release], base);
-        let first = self.if_stmt(cond, first_yes, vec![wait, second], base);
-        let round = self.block_of(vec![enlist, first], base);
+        let second_hold = take_hold(self);
+        let drop_on_fail = marker(self, "__wait_drop");
+        let second = self.if_stmt(cond.clone(), second_yes, vec![drop_on_fail, fail_if_closed, release], base);
+        let drop_before_park = marker(self, "__wait_drop");
+        let first = self.if_stmt(cond.clone(), first_yes, vec![drop_before_park, wait, second_hold, second], base);
+        let first_hold = take_hold(self);
+        // Hold first, then enlist: waiting for the hold must not happen while enlisted, or a
+        // firing meant for the signal could land on the wait for the hold. Every change of the
+        // state is made under the hold, so nothing is missed between the check and parking.
+        let round = self.block_of(vec![first_hold, enlist, first], base);
         let go_false = Expr::Binary {
             op: BinOp::Eq,
             left: Box::new(self.synth_ident(&go, base)),
             right: Box::new(Expr::Literal(LitVal::Bool(false), self.synth_span(base))),
             span: self.synth_span(base),
         };
+        let body_begin = marker(self, "__wait_body");
+        let body_end = marker(self, "__wait_end");
         let lets = vec![
             Stmt::Let { name: sig, type_ann: None, init: signal, span: self.synth_span(base) },
             Stmt::Let { name: go.clone(), type_ann: None, init: Expr::Literal(LitVal::Bool(false), self.synth_span(base)), span: self.synth_span(base) },
+            Stmt::Let { name: hold.clone(), type_ann: None, init: Expr::ArrayLit(Vec::new(), self.synth_span(base)), span: self.synth_span(base) },
             Stmt::While { cond: go_false, body: round, span: self.synth_span(base) },
+            body_begin,
             Stmt::Expr(Expr::Block(body)),
+            body_end,
         ];
         let span = base;
         let outer = Block { stmts: lets, tail_expr: None, span };
