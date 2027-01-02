@@ -1,0 +1,30 @@
+# A start gate. Four workers wait until the gate is open; main opens it and fires once for each
+# (a firing wakes one waiter, and is lost for anyone not yet waiting, so the state does the work:
+# a worker that arrives after the gate opened sees it at once). `wait ... until` enlists before it
+# looks, so no firing is missed, and nobody spins.
+#
+# A `wait ... until` body is not atomic with its check, so the body must not depend on the
+# condition still holding; use it to wait for a state, not to take a share of one.
+shared static Gate = (open: 0, started: 0)
+
+fn worker(sig):
+    wait sig until Gate.open == 1:
+        Gate.started += 1
+    send(0, 1)
+
+fn main() -> Int:
+    let (trigger, sig) = signal()
+    let i = 0
+    while i < 4:
+        spawn worker(sig)
+        i = i + 1
+    Gate.open = 1
+    let k = 0
+    while k < 4:
+        signal_fire(trigger)
+        k = k + 1
+    let done = 0
+    while done < 4:
+        receive()
+        done = done + 1
+    return Gate.started

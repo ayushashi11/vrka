@@ -685,7 +685,7 @@ fn an_explicit_exclusive_update_is_the_default_one() {
 
 #[test]
 fn a_signal_wakes_one_waiter_per_firing_and_a_firing_with_no_waiter_is_lost() {
-    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    let v = claim_value(claim)\n    claim_done(claim)\n    send(0, v)\nfn main() -> Int:\n    let s = signal()\n    let lost = signal_fire(s, 9)\n    spawn worker(s)\n    spawn worker(s)\n    let got = 0\n    let woken = 0\n    while woken < 2:\n        if signal_fire(s, 5):\n            got = got + receive()\n            woken = woken + 1\n    return got * 10 + woken\n";
+    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    let v = claim_value(claim)\n    claim_done(claim)\n    send(0, v)\nfn main() -> Int:\n    let (t, s) = signal()\n    let lost = signal_fire(t, 9)\n    spawn worker(s)\n    spawn worker(s)\n    let got = 0\n    let woken = 0\n    while woken < 2:\n        if signal_fire(t, 5):\n            got = got + receive()\n            woken = woken + 1\n    return got * 10 + woken\n";
     // `lost` fired before anybody waited, so it woke nobody and no 9 arrives.
     let value = run_project(&[("main.mesh", source)]);
     assert_eq!(value, Value::Int(102));
@@ -693,7 +693,7 @@ fn a_signal_wakes_one_waiter_per_firing_and_a_firing_with_no_waiter_is_lost() {
 
 #[test]
 fn a_claim_dropped_without_done_passes_the_firing_to_the_next_waiter() {
-    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    send(0, 1)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(s, 1)\n    let a = receive()\n    let b = receive()\n    return a + b\n";
+    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    send(0, 1)\nfn main() -> Int:\n    let (t, s) = signal()\n    spawn worker(s)\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(t, 1)\n    let a = receive()\n    let b = receive()\n    return a + b\n";
     // One firing only: the first worker ends without `claim_done`, so the VM fires it again.
     let value = run_project(&[("main.mesh", source)]);
     assert_eq!(value, Value::Int(2));
@@ -716,7 +716,7 @@ fn assert_all_native(source: &str) {
 #[test]
 fn shared_statics_exclusive_updates_and_signals_run_as_native_code() {
     assert_all_native("shared static Counter = (n: 0, by: [0, 0])\nfn worker(me: Int):\n    Counter.n += 1\n    optimistic Counter.by[me] += 1\n    exclusive Counter.n += 1\n    send(0, 1)\nfn main() -> Int:\n    spawn worker(0)\n    return receive() + Counter.n\n");
-    assert_all_native("fn worker(s):\n    let claim = signal_wait(s)\n    let v = claim_value(claim)\n    claim_done(claim)\n    send(0, v)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    return receive()\n");
+    assert_all_native("fn worker(s):\n    let claim = signal_wait(s)\n    let v = claim_value(claim)\n    claim_done(claim)\n    send(0, v)\nfn main() -> Int:\n    let (t, s) = signal()\n    spawn worker(s)\n    return receive()\n");
 }
 
 #[test]
@@ -731,7 +731,7 @@ fn shared_statics_and_signals_survive_a_collection_at_every_allocation() {
     // The checking engine collects at every allocation and checks every address, so a cell, a
     // guard or a claim that the collector lost or moved wrongly shows up.
     use vmm::vm::IonVM;
-    let source = "shared static C = (n: 0, xs: [1, 2, 3])\nfn worker(s):\n    let claim = signal_wait(s)\n    claim_done(claim)\n    C.xs[0] += 1\n    exclusive C.n += 1\n    send(0, claim_value(claim))\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(s, 5)\n    return receive() * 100 + C.n * 10 + C.xs[0]\n";
+    let source = "shared static C = (n: 0, xs: [1, 2, 3])\nfn worker(s):\n    let claim = signal_wait(s)\n    claim_done(claim)\n    C.xs[0] += 1\n    exclusive C.n += 1\n    send(0, claim_value(claim))\nfn main() -> Int:\n    let (t, s) = signal()\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(t, 5)\n    return receive() * 100 + C.n * 10 + C.xs[0]\n";
     let (dir, result) = project(&[("main.mesh", source)]);
     let bytecode = result.unwrap_or_else(|e| panic!("does not compile: {}", e));
     let mut vm = IonVM::new_native_checked(bytecode).unwrap_or_else(|_| panic!("vm init"));
@@ -761,7 +761,7 @@ fn run_both_errors(source: &str) -> (String, String) {
 
 #[test]
 fn a_process_waiting_on_a_signal_nobody_fires_is_reported() {
-    let source = "fn main() -> Int:\n    let s = signal()\n    let claim = signal_wait(s)\n    return 1\n";
+    let source = "fn main() -> Int:\n    let (t, s) = signal()\n    let claim = signal_wait(s)\n    return 1\n";
     let (interpreter, native) = run_both_errors(source);
     for error in [interpreter, native] {
         assert!(error.contains("deadlock") && error.contains("process 0 waits for a firing of signal"), "{error}");
@@ -770,7 +770,7 @@ fn a_process_waiting_on_a_signal_nobody_fires_is_reported() {
 
 #[test]
 fn every_waiting_process_is_named_with_what_it_waits_for() {
-    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    send(0, 1)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    return receive()\n";
+    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    send(0, 1)\nfn main() -> Int:\n    let (t, s) = signal()\n    spawn worker(s)\n    return receive()\n";
     let (interpreter, native) = run_both_errors(source);
     for error in [interpreter, native] {
         assert!(error.contains("process 0 waits for a message"), "{error}");
@@ -781,7 +781,7 @@ fn every_waiting_process_is_named_with_what_it_waits_for() {
 #[test]
 fn a_program_that_is_not_stuck_is_not_reported() {
     // The worker is woken by the firing in time; a message wait alone is never reported either.
-    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    claim_done(claim)\n    send(0, 7)\nfn main() -> Int:\n    let s = signal()\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(s)\n    return receive()\n";
+    let source = "fn worker(s):\n    let claim = signal_wait(s)\n    claim_done(claim)\n    send(0, 7)\nfn main() -> Int:\n    let (t, s) = signal()\n    spawn worker(s)\n    let fired = false\n    while fired == false:\n        fired = signal_fire(t)\n    return receive()\n";
     assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(7));
 }
 
@@ -799,4 +799,85 @@ fn the_default_update_holds_the_cell_only_for_the_edit_so_two_statics_cannot_dea
     // lock, so nobody waits for a lock while holding one.
     let source = "shared static A = (n: 0)\nshared static B = (n: 0)\nfn one():\n    let i = 0\n    while i < 30:\n        A.n = B.n + 1\n        B.n = A.n + 1\n        i = i + 1\n    send(0, 1)\nfn two():\n    let i = 0\n    while i < 30:\n        B.n += A.n\n        A.n += B.n\n        i = i + 1\n    send(0, 1)\nfn main() -> Int:\n    spawn one()\n    spawn two()\n    receive()\n    receive()\n    return 1\n";
     assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(1));
+}
+
+// ── trigger and sig, `wait until`, `:Closed`, and `wait` arms in `receive:` ─────────────
+
+#[test]
+fn only_the_trigger_fires_and_only_the_sig_waits() {
+    let (interpreter, native) = run_both_errors_any("fn main() -> Int:\n    let (t, s) = signal()\n    signal_fire(s)\n    return 1\n");
+    for error in [interpreter, native] {
+        assert!(error.contains("signal_fire") && error.contains("trigger"), "{error}");
+    }
+    let (interpreter, native) = run_both_errors_any("fn main() -> Int:\n    let (t, s) = signal()\n    let c = signal_wait(t)\n    return 1\n");
+    for error in [interpreter, native] {
+        assert!(error.contains("signal_wait"), "{error}");
+    }
+}
+
+/// Like `run_both_errors`, for a program that ends with a process error instead of a deadlock.
+fn run_both_errors_any(source: &str) -> (String, String) {
+    run_both_errors(source)
+}
+
+#[test]
+fn wait_until_checks_after_it_enlists_and_a_wake_with_a_false_condition_passes_on() {
+    // Two waiters, one permit at a time: each firing is taken by a waiter whose condition holds.
+    let source = "shared static Permits = (free: 0)\nfn worker(sig):\n    wait sig until Permits.free > 0:\n        Permits.free -= 1\n    send(0, 7)\nfn main() -> Int:\n    let (trigger, sig) = signal()\n    spawn worker(sig)\n    spawn worker(sig)\n    Permits.free += 1\n    signal_fire(trigger)\n    let a = receive()\n    Permits.free += 1\n    signal_fire(trigger)\n    let b = receive()\n    return a + b + Permits.free\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(14));
+    assert_all_native(source);
+}
+
+#[test]
+fn a_stateful_wait_never_misses_a_firing_however_the_processes_interleave() {
+    // Each of 6 workers takes one permit; the permits are given one by one. Whatever the order in
+    // which workers enlist and firings land, all six finish: no wake-up is lost and none spins.
+    let source = "shared static Permits = (free: 0, taken: 0)\nfn worker(sig):\n    wait sig until Permits.free > 0:\n        Permits.free -= 1\n        Permits.taken += 1\n    send(0, 1)\nfn main() -> Int:\n    let (trigger, sig) = signal()\n    let i = 0\n    while i < 6:\n        spawn worker(sig)\n        i = i + 1\n    let k = 0\n    while k < 6:\n        Permits.free += 1\n        signal_fire(trigger)\n        k = k + 1\n    let done = 0\n    while done < 6:\n        receive()\n        done = done + 1\n    return Permits.taken * 10 + Permits.free\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(60));
+}
+
+#[test]
+fn the_last_trigger_dropped_wakes_waiters_with_closed() {
+    // The owner makes the signal, hands out the wait side and ends: its trigger goes with it.
+    let source = "fn owner(me):\n    let (t, s) = signal()\n    send(me, s)\n    let stop = receive()\n    return 0\nfn waiter(s):\n    let c = signal_wait(s)\n    send(0, claim_closed(c))\nfn main() -> Int:\n    let o = spawn owner(0)\n    let s = receive()\n    spawn waiter(s)\n    spawn waiter(s)\n    send(o, 1)\n    let a = receive()\n    let b = receive()\n    let c = signal_wait(s)\n    if a and b and claim_closed(c):\n        return 2\n    return 0\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(2));
+}
+
+#[test]
+fn a_wait_until_on_a_closed_signal_with_a_false_condition_ends_the_process() {
+    let source = "shared static S = (n: 0)\nfn owner(me):\n    let (t, s) = signal()\n    send(me, s)\n    let stop = receive()\n    return 0\nfn main() -> Int:\n    let o = spawn owner(0)\n    let s = receive()\n    send(o, 1)\n    wait s until S.n > 0:\n        return 1\n    return 0\n";
+    let (interpreter, native) = run_both_errors_any(source);
+    for error in [interpreter, native] {
+        assert!(error.contains("closed"), "{error}");
+    }
+}
+
+#[test]
+fn a_receive_can_end_on_a_signal_like_on_a_timeout() {
+    // `DatabaseIsDead`: a `wait` arm releases the receive with no message at all.
+    let source = "fn session(dead, jobs):\n    receive:\n        (op: \"rows\", data: d) => send(0, d)\n        wait dead as why => send(0, 100)\n        wait jobs as j => send(0, j)\n        after 2000 => send(0, -1)\nfn main() -> Int:\n    let (dead_trigger, dead) = signal()\n    let (jobs_trigger, jobs) = signal()\n    let p = spawn session(dead, jobs)\n    let a = receive:\n        (x: 1) => 0\n        after 100 => 1\n    signal_fire(jobs_trigger, 5)\n    let b = receive()\n    let q = spawn session(dead, jobs)\n    send(q, (op: \"rows\", data: 3))\n    let c = receive()\n    let r = spawn session(dead, jobs)\n    let t = receive:\n        after 100 => 0\n    signal_fire(dead_trigger, :Dead)\n    let d = receive()\n    return b * 1000 + c * 100 + d + a\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(5401));
+    assert_all_native(source);
+}
+
+#[test]
+fn a_receive_that_ends_on_a_message_gives_a_firing_it_did_not_take_to_the_next_waiter() {
+    // The session takes a message and leaves; the signal it had enlisted on is then free for the
+    // other waiter, which takes the one firing.
+    let source = "fn session(jobs):\n    receive:\n        (op: \"stop\") => send(0, 1)\n        wait jobs as j => send(0, j)\nfn other(jobs):\n    let c = signal_wait(jobs)\n    send(0, claim_value(c))\nfn main() -> Int:\n    let (t, jobs) = signal()\n    let p = spawn session(jobs)\n    let a = receive:\n        after 100 => 0\n    send(p, (op: \"stop\"))\n    let one = receive()\n    spawn other(jobs)\n    let b = receive:\n        after 100 => 0\n    signal_fire(t, 9)\n    let two = receive()\n    return one * 10 + two\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(19));
+}
+
+#[test]
+fn a_receive_with_a_wait_arm_and_a_message_already_queued_takes_the_message_first() {
+    let source = "fn session(jobs):\n    receive:\n        wait jobs as j => send(0, j)\n        (op: \"go\") => send(0, 1)\nfn main() -> Int:\n    let (t, jobs) = signal()\n    let p = spawn session(jobs)\n    send(p, (op: \"go\"))\n    let a = receive()\n    return a\n";
+    assert_eq!(run_project(&[("main.mesh", source)]), Value::Int(1));
+}
+
+#[test]
+fn the_signal_examples_run_on_both_engines() {
+    let gate = include_str!("../../examples/signals/gate.mesh");
+    assert_eq!(run_project(&[("main.mesh", gate)]), Value::Int(4));
+    let dead = include_str!("../../examples/signals/database_is_dead.mesh");
+    assert_eq!(run_project(&[("main.mesh", dead)]), Value::Int(3));
 }

@@ -221,7 +221,7 @@ impl Builtins {
             param_types: vec![],
             is_variadic: true,
             ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
-            doc: "A signal: processes wait on it with `signal_wait`; `signal_fire` wakes the oldest waiter only, and a firing with nobody waiting is lost",
+            doc: "`let (trigger, sig) = signal()`: the trigger fires, `sig` waits. `signal_fire(trigger)` wakes the oldest waiter only, and a firing with nobody waiting is lost. The last trigger dropped closes the signal: waiters wake with `:Closed`",
         });
         self.register(BuiltinFn {
             name: "signal_fire",
@@ -236,6 +236,55 @@ impl Builtins {
             is_variadic: true,
             ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
             doc: "`signal_wait(s)`: wait to be woken; gives a claim",
+        });
+        self.register(BuiltinFn {
+            name: "signal_enlist",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "`signal_enlist(sig)`: join the waiters of `sig` now, before looking at the state. Gives a ticket for `ticket_wait` or `ticket_cancel`",
+        });
+        self.register(BuiltinFn {
+            name: "ticket_wait",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Var(crate::types::ty::TypeVarId(1)),
+            doc: "`ticket_wait(t)`: park until woken, then give a claim. A firing that came after `signal_enlist` is not lost",
+        });
+        self.register(BuiltinFn {
+            name: "ticket_cancel",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "`ticket_cancel(t)`: leave the waiters. A firing already given to this process goes to the next waiter",
+        });
+        self.register(BuiltinFn {
+            name: "claim_release",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "`claim_release(c)`: give the firing to the next waiter without using it",
+        });
+        self.register(BuiltinFn {
+            name: "claim_closed",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Bool,
+            doc: "Was the waiter woken because the last trigger is gone?",
+        });
+        self.register(BuiltinFn {
+            name: "receive_enlist",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Made up by `receive:` with `wait` arms: enlist on a signal; its firing arrives as a message",
+        });
+        self.register(BuiltinFn {
+            name: "signal_leave",
+            param_types: vec![],
+            is_variadic: true,
+            ret_type: Type::Unit,
+            doc: "Made up by `receive:` with `wait` arms: leave the signals, passing on any firing that was not taken",
         });
         self.register(BuiltinFn {
             name: "claim_value",

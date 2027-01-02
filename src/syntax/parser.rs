@@ -36,6 +36,8 @@ pub struct Parser<'a> {
     prev_span: Span,
     /// Counts the names and spans made up for `try`/`catch`, so that no two are alike.
     synth: usize,
+    /// Statements made by one `let (a, b) = e`, handed out after the first.
+    pending: std::collections::VecDeque<Stmt>,
     /// The error names of the enclosing `catch` arms: what `rethrow` returns.
     catch_errs: Vec<String>,
     /// For each enclosing function body: whether it is `main`. Empty at the top level of a module.
@@ -52,6 +54,7 @@ impl<'a> Parser<'a> {
             peeked: None,
             prev_span: Span::default(),
             synth: 0,
+            pending: Default::default(),
             catch_errs: Vec::new(),
             fn_is_main: Vec::new(),
             in_impl: false,
@@ -136,6 +139,9 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_item(&mut self) -> Result<Item, ParseError> {
+        if let Some(stmt) = self.pending.pop_front() {
+            return Ok(Item::Stmt(stmt));
+        }
         match &self.current.kind {
             TokenKind::Fn => {
                 let decl = self.parse_fn_def()?;
@@ -646,7 +652,47 @@ impl<'a> Parser<'a> {
             }
             return Ok(stmt);
         }
+        // `wait s until cond:` and a block: wait until the state is right, without spinning.
+        if self.check_contextual("wait") && matches!(self.peek().kind, TokenKind::Ident(_)) {
+            return self.parse_wait_until();
+        }
+        let let_tuple = self.check(&TokenKind::Let) && self.peek_check(&TokenKind::LParen);
         match &self.current.kind {
+            TokenKind::Let if let_tuple => {
+                // `let (a, b) = e`: a name for the whole value, then one name per element.
+                let kw = self.advance();
+                self.expect(&TokenKind::LParen)?;
+                let mut names = Vec::new();
+                loop {
+                    names.push(self.parse_ident_name()?);
+                    if self.match_token(&TokenKind::Comma) {
+                        if self.check(&TokenKind::RParen) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                self.expect(&TokenKind::RParen)?;
+                self.expect(&TokenKind::Eq)?;
+                let init = self.parse_expr()?;
+                let span = kw.span.merge(init.span());
+                if self.check(&TokenKind::Semicolon) {
+                    self.advance();
+                }
+                self.synth += 1;
+                let whole = format!("__let{}", self.synth);
+                let mut parts = Vec::new();
+                for (at, name) in names.into_iter().enumerate() {
+                    let base = self.synth_ident(&whole, span);
+                    let index_span = self.synth_span(span);
+                    let index = Expr::Literal(LitVal::Int(at as i64), self.synth_span(span));
+                    let item = Expr::Index { base: Box::new(base), index: Box::new(index), span: index_span };
+                    parts.push(Stmt::Let { name, type_ann: None, init: item, span: self.synth_span(span) });
+                }
+                self.pending.extend(parts);
+                Ok(Stmt::Let { name: whole, type_ann: None, init, span })
+            }
             TokenKind::Let => {
                 let kw = self.advance();
                 let name = self.parse_ident_name()?;
@@ -802,6 +848,168 @@ impl<'a> Parser<'a> {
         op
     }
 
+    /// A `receive:` with `wait` arms. The process enlists on each signal first; the VM turns a
+    /// firing into a message `(__signal: i, value: v)` in its own mailbox, which the arm for
+    /// signal `i` takes like any message. Every arm first leaves the signals (`signal_leave`), which
+    /// gives a firing it did not take to the next waiter. The arms are tried in the order a
+    /// `receive:` always tries them: messages by age, so a firing comes after the messages that are
+    /// already in the mailbox.
+    fn desugar_wait_arms(
+        &mut self,
+        span: Span,
+        arms: Vec<MatchArm>,
+        waits: Vec<(Expr, Option<String>, Expr)>,
+        after: Option<Box<(Expr, Expr)>>,
+    ) -> Expr {
+        self.synth += 1;
+        let id = self.synth;
+        let mut stmts = Vec::new();
+        let mut new_arms = Vec::new();
+        let make_leave_block = |p: &mut Self, body: Expr| {
+            let leave = p.call_stmt("signal_leave", vec![], span);
+            Expr::Block(Block { stmts: vec![leave], tail_expr: Some(Box::new(body)), span: p.synth_span(span) })
+        };
+        for arm in arms {
+            let body = make_leave_block(self, arm.body);
+            new_arms.push(MatchArm { pattern: arm.pattern, body, span: arm.span });
+        }
+        for (at, (signal, name, body)) in waits.into_iter().enumerate() {
+            let var = format!("__sg{id}_{at}");
+            stmts.push(Stmt::Let { name: var.clone(), type_ann: None, init: signal, span: self.synth_span(span) });
+            let sig = self.synth_ident(&var, span);
+            let tag = Expr::Literal(LitVal::Int(at as i64), self.synth_span(span));
+            stmts.push(self.call_stmt("receive_enlist", vec![sig, tag], span));
+            let tag_pattern = PatternNode::Literal(LitVal::Int(at as i64), self.synth_span(span));
+            let value_pattern = match name {
+                Some(name) => PatternNode::Bind(name, self.synth_span(span)),
+                None => PatternNode::Wildcard(self.synth_span(span)),
+            };
+            let pattern = PatternNode::Struct {
+                name: None,
+                fields: vec![
+                    StructPatternNode::KeyValue { key: "__signal".to_string(), value: Box::new(tag_pattern), span: self.synth_span(span) },
+                    StructPatternNode::KeyValue { key: "value".to_string(), value: Box::new(value_pattern), span: self.synth_span(span) },
+                ],
+                span: self.synth_span(span),
+            };
+            let body = make_leave_block(self, body);
+            new_arms.push(MatchArm { pattern, body, span: self.synth_span(span) });
+        }
+        let after = after.map(|pair| {
+            let (ms, body) = *pair;
+            Box::new((ms, make_leave_block(self, body)))
+        });
+        let receive = Expr::Match {
+            target: Box::new(Expr::Receive(span)),
+            arms: new_arms,
+            selective: true,
+            after,
+            exhaustive: false,
+            span,
+        };
+        Expr::Block(Block { stmts, tail_expr: Some(Box::new(receive)), span: self.synth_span(span) })
+    }
+
+    fn call_stmt(&mut self, name: &str, args: Vec<Expr>, base: Span) -> Stmt {
+        let callee = self.synth_ident(name, base);
+        Stmt::Expr(Expr::Call { callee: Box::new(callee), args, span: self.synth_span(base) })
+    }
+
+    fn block_of(&mut self, stmts: Vec<Stmt>, base: Span) -> Block {
+        Block { stmts, tail_expr: None, span: self.synth_span(base) }
+    }
+
+    fn if_stmt(&mut self, cond: Expr, then: Vec<Stmt>, otherwise: Vec<Stmt>, base: Span) -> Stmt {
+        let then_branch = self.block_of(then, base);
+        let else_branch = Some(self.block_of(otherwise, base));
+        Stmt::Expr(Expr::If { cond: Box::new(cond), then_branch, else_branch, span: self.synth_span(base) })
+    }
+
+    /// `wait s until cond:` with a block. The process puts itself on the waiters of `s` *before* it
+    /// looks at `cond`, so a firing in between is not missed, and then parks until it is woken. A
+    /// wake that finds `cond` false gives the firing to the next waiter and starts again. Written
+    /// out (`cond` is evaluated twice per round, so it must not have effects):
+    ///
+    ///     let sig = s; let go = false
+    ///     while go == false:
+    ///         let t = signal_enlist(sig)
+    ///         if cond: ticket_cancel(t); go = true
+    ///         else:
+    ///             let c = ticket_wait(t)
+    ///             if cond: claim_done(c); go = true
+    ///             else: (if claim_closed(c): __fail(..)); claim_release(c)
+    ///     { body }
+    fn parse_wait_until(&mut self) -> Result<Stmt, ParseError> {
+        let kw = self.advance();
+        let signal = self.parse_expr()?;
+        if !self.check_contextual("until") {
+            return Err(ParseError::new("expected `until` and a condition after `wait <signal>`", self.current.span));
+        }
+        self.advance();
+        let cond = self.parse_expr()?;
+        if self.check(&TokenKind::Colon) {
+            self.advance();
+        }
+        self.skip_terminators();
+        let body = self.parse_block()?;
+        let base = kw.span;
+        self.synth += 1;
+        let id = self.synth;
+        let (sig, go, ticket, claim) = (format!("__ws{id}"), format!("__wg{id}"), format!("__wt{id}"), format!("__wc{id}"));
+        let set_go = |p: &mut Self| {
+            let target = p.synth_ident(&go, base);
+            let val = Expr::Literal(LitVal::Bool(true), p.synth_span(base));
+            Stmt::Assign { target, val, optimistic: false, span: p.synth_span(base) }
+        };
+        // The pieces of one round.
+        let enlist = {
+            let callee = self.synth_ident("signal_enlist", base);
+            let arg = self.synth_ident(&sig, base);
+            Stmt::Let { name: ticket.clone(), type_ann: None, init: Expr::Call { callee: Box::new(callee), args: vec![arg], span: self.synth_span(base) }, span: self.synth_span(base) }
+        };
+        let cancel = { let a = self.synth_ident(&ticket, base); self.call_stmt("ticket_cancel", vec![a], base) };
+        let first_yes = vec![cancel, set_go(self)];
+        let wait = {
+            let callee = self.synth_ident("ticket_wait", base);
+            let arg = self.synth_ident(&ticket, base);
+            Stmt::Let { name: claim.clone(), type_ann: None, init: Expr::Call { callee: Box::new(callee), args: vec![arg], span: self.synth_span(base) }, span: self.synth_span(base) }
+        };
+        let done = { let a = self.synth_ident(&claim, base); self.call_stmt("claim_done", vec![a], base) };
+        let second_yes = vec![done, set_go(self)];
+        let closed_test = {
+            let callee = self.synth_ident("claim_closed", base);
+            let arg = self.synth_ident(&claim, base);
+            Expr::Call { callee: Box::new(callee), args: vec![arg], span: self.synth_span(base) }
+        };
+        let fail = {
+            let msg = Expr::Literal(LitVal::String("wait until: the signal is closed and its condition is false".to_string()), self.synth_span(base));
+            self.call_stmt("__fail", vec![msg], base)
+        };
+        let fail_if_closed = {
+            let then_branch = self.block_of(vec![fail], base);
+            Stmt::Expr(Expr::If { cond: Box::new(closed_test), then_branch, else_branch: None, span: self.synth_span(base) })
+        };
+        let release = { let a = self.synth_ident(&claim, base); self.call_stmt("claim_release", vec![a], base) };
+        let second = self.if_stmt(cond.clone(), second_yes, vec![fail_if_closed, release], base);
+        let first = self.if_stmt(cond, first_yes, vec![wait, second], base);
+        let round = self.block_of(vec![enlist, first], base);
+        let go_false = Expr::Binary {
+            op: BinOp::Eq,
+            left: Box::new(self.synth_ident(&go, base)),
+            right: Box::new(Expr::Literal(LitVal::Bool(false), self.synth_span(base))),
+            span: self.synth_span(base),
+        };
+        let lets = vec![
+            Stmt::Let { name: sig, type_ann: None, init: signal, span: self.synth_span(base) },
+            Stmt::Let { name: go.clone(), type_ann: None, init: Expr::Literal(LitVal::Bool(false), self.synth_span(base)), span: self.synth_span(base) },
+            Stmt::While { cond: go_false, body: round, span: self.synth_span(base) },
+            Stmt::Expr(Expr::Block(body)),
+        ];
+        let span = base;
+        let outer = Block { stmts: lets, tail_expr: None, span };
+        Ok(Stmt::Expr(Expr::Block(outer)))
+    }
+
     // ── Block ───────────────────────────────────────────────────────────────
 
     pub fn parse_block(&mut self) -> Result<Block, ParseError> {
@@ -812,6 +1020,13 @@ impl<'a> Parser<'a> {
         self.skip_terminators();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let stmt = self.parse_stmt()?;
+            if !self.pending.is_empty() {
+                // `let (a, b) = e` made several statements: they all go in, in order.
+                stmts.push(stmt);
+                stmts.extend(self.pending.drain(..));
+                self.skip_terminators();
+                continue;
+            }
             self.skip_terminators();
 
             // Check if last stmt can be tail expression
@@ -1396,10 +1611,33 @@ impl<'a> Parser<'a> {
                 self.lexer.push_mode(LexMode::ExprMl);
                 let mut arms = Vec::new();
                 let mut after = None;
+                // `wait sig as v => body` arms: (signal, name for the payload, body).
+                let mut waits: Vec<(Expr, Option<String>, Expr)> = Vec::new();
                 while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
                     self.skip_terminators();
                     if self.check(&TokenKind::RBrace) {
                         break;
+                    }
+                    if self.check_contextual("wait") && matches!(self.peek().kind, TokenKind::Ident(_)) {
+                        let wait_kw = self.advance();
+                        if after.is_some() {
+                            return Err(ParseError::new("The 'after' arm comes last in a 'receive'", wait_kw.span));
+                        }
+                        let signal = self.parse_expr()?;
+                        let name = if self.check_contextual("as") {
+                            self.advance();
+                            Some(self.parse_ident_name()?)
+                        } else {
+                            None
+                        };
+                        self.expect(&TokenKind::FatArrow)?;
+                        let body = self.parse_expr()?;
+                        waits.push((signal, name, body));
+                        if self.check(&TokenKind::Comma) || self.check(&TokenKind::Semicolon) {
+                            self.advance();
+                        }
+                        self.skip_terminators();
+                        continue;
                     }
                     let is_after = matches!(&self.current.kind, TokenKind::Ident(name) if name == "after")
                         && !self.peek_check(&TokenKind::FatArrow);
@@ -1435,13 +1673,17 @@ impl<'a> Parser<'a> {
                 }
                 let rbrace = self.expect(&TokenKind::RBrace)?;
                 self.lexer.pop_mode();
+                let span = kw.span.merge(rbrace.span);
+                if !waits.is_empty() {
+                    return Ok(self.desugar_wait_arms(span, arms, waits, after));
+                }
                 Ok(Expr::Match {
                     target: Box::new(Expr::Receive(kw.span)),
                     arms,
                     selective: true,
                     after,
                     exhaustive: false,
-                    span: kw.span.merge(rbrace.span),
+                    span,
                 })
             }
             TokenKind::Fn => {
